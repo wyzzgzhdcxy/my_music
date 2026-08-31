@@ -115,10 +115,21 @@
 
 ### 从源码构建
 
+**环境要求**
+
+| 工具 | 版本 |
+|------|------|
+| Go | 1.25+ |
+| Node.js | 20+ |
+| Wails CLI | v2.15.0 |
+
 ```bash
 # 克隆项目
-git clone git@github.com:wyzzgzhxy/my_music.git
+git clone git@github.com:wyzzgzhdcxy/my_music.git
 cd my_music
+
+# 安装 Wails CLI（如未安装）
+go install github.com/wailsapp/wails/v2/cmd/wails@v2.15.0
 
 # 安装依赖
 go mod download
@@ -129,9 +140,21 @@ wails dev
 
 # 构建发布版本
 wails build
+# 或使用脚本: .\scripts\build-local.ps1
+# 脚本默认会把产物复制到 E:\application\我的工具箱，
+# 用 -DeployDir <目录> 覆盖，-NoDeploy 跳过部署
 ```
 
-构建产物位于 `build/bin/` 目录。
+构建产物位于 `build/bin/我的音乐盒.exe`。
+
+### 发布版本
+
+本地打 tag 并推送后会触发 GitHub Actions 自动构建 Windows 包并发布 Release：
+
+```powershell
+.\scripts\release.ps1              # 交互输入版本号
+.\scripts\release.ps1 -Version 1.2.3
+```
 
 ## 项目结构
 
