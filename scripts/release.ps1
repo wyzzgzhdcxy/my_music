@@ -57,8 +57,11 @@ function Get-CurrentBranch {
 }
 
 function Get-LatestTag {
-    $raw = git describe --tags --abbrev=0 2>$null
-    if ($LASTEXITCODE -ne 0) { return $null }
+    try {
+        $raw = & git describe --tags --abbrev=0
+    } catch {
+        return $null
+    }
     if (-not $raw) { return $null }
     $clean = $raw | Where-Object { $_ -match '^v?\d+(\.\d+){1,2}$' } | Select-Object -First 1
     if (-not $clean) { return $null }
