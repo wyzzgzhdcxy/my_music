@@ -6,16 +6,16 @@ import (
 	"net"
 	"net/http"
 	"time"
-	myUtil "github.com/wyzzgzhdcxy/wcj-go-common/utils"
 
-	"context"
-	"github.com/wailsapp/wails/v2"
-	"github.com/wailsapp/wails/v2/pkg/options"
-	"github.com/wailsapp/wails/v2/pkg/options/assetserver"
+	myUtil "github.com/wyzzgzhdcxy/wcj-go-common/utils"
+	"github.com/wailsapp/wails/v3/pkg/application"
 )
 
 //go:embed all:frontend/dist
 var assets embed.FS
+
+//go:embed build/windows/icon.ico
+var appIcon []byte
 
 func main() {
 	startTime := time.Now()
@@ -32,35 +32,46 @@ func main() {
 	}
 
 	// Create an instance of the app structure
-	app := NewApp()
+	a := NewApp()
 
 	log.Printf("[启动] Wails 应用创建完成 耗时: %s", time.Since(startTime))
 
-	// Create application with options
-	err = wails.Run(&options.App{
-		Title:         "我的音乐盒",
-		Width:         924,
-		Height:        568,
-		Frameless:     true,
-		DisableResize: false,
-		MinWidth:      0,
-		MinHeight:     0,
-		MaxWidth:      0,
-		MaxHeight:     0,
-		AssetServer: &assetserver.Options{
-			Assets: assets,
+	// 共用 WebView2 用户数据目录（UDF）：和自研的其它 Wails 程序指向同一个
+	// 目录，各程序共用同一个浏览器进程，登录态也能互通。
+	udfPath, udfErr := EnsureSharedUserDataDir()
+	if udfErr != nil {
+		log.Printf("[ERROR] %v", udfErr)
+	}
+
+	wailsApp := application.New(application.Options{
+		Name: "我的音乐盒",
+		Icon: appIcon,
+		Assets: application.AssetOptions{
+			Handler: application.AssetFileServerFS(assets),
 		},
-		BackgroundColour: &options.RGBA{R: 10, G: 15, B: 30, A: 1},
-		OnStartup:        app.startup,
-		OnDomReady: func(ctx context.Context) {
-			log.Printf("[启动] ========== 页面 DOM 就绪 ========== 耗时: %s", time.Since(startTime))
+		Services: []application.Service{
+			application.NewService(a),
 		},
-		Bind: []any{
-			app,
+		Windows: application.WindowsOptions{
+			// 共用 UDF：%APPDATA%\MySuiteSharedWebView
+			WebviewUserDataPath: udfPath,
+		},
+		Mac: application.MacOptions{
+			ApplicationShouldTerminateAfterLastWindowClosed: true,
 		},
 	})
 
-	if err != nil {
+	wailsApp.Window.NewWithOptions(application.WebviewWindowOptions{
+		Name:             "main",
+		Title:            "我的音乐盒",
+		Width:            924,
+		Height:           568,
+		Frameless:        true,
+		BackgroundColour: application.NewRGB(10, 15, 30),
+		URL:              "/",
+	})
+
+	if err := wailsApp.Run(); err != nil {
 		println("Error:", err.Error())
 	}
 }

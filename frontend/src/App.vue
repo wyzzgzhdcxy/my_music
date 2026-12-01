@@ -1,7 +1,7 @@
 <script lang="ts" setup>
 import { ref, onMounted, onUnmounted, computed, watch, nextTick } from 'vue'
-import { GetMediaFiles, GetLyric, SelectMusicFolder, ClearThumbnails, GetCover, LogMessage, OpenCacheFolder, GetWhttpAddr } from '../wailsjs/go/main/App'
-import { WindowMinimise, Quit, WindowSetSize, WindowSetPosition, WindowGetPosition, WindowGetSize, WindowSetMinSize, WindowSetMaxSize, WindowSetAlwaysOnTop, WindowIsMinimised, WindowToggleMaximise, WindowIsMaximised, WindowFullscreen, WindowUnfullscreen, WindowIsFullscreen } from '../wailsjs/runtime/runtime'
+import { App } from '../bindings/my_music'
+import { Application, Window } from '@wailsio/runtime'
 import PlaylistPanel from './components/PlaylistPanel.vue'
 import MenuPanel from './components/MenuPanel.vue'
 import VideoPlayer from './components/VideoPlayer.vue'
@@ -196,25 +196,25 @@ async function toggleSmallScreen() {
   const wasSmallScreen = isSmallScreen.value
   isSmallScreen.value = !isSmallScreen.value
 
-  const pos = await WindowGetPosition()
-  const size = await WindowGetSize()
+  const pos = await Window.Position()
+  const size = await Window.Size()
 
   if (isSmallScreen.value) {
     // 进入小屏模式，保存当前窗口尺寸
-    smallScreenRestoreSize.value = { width: size.w, height: size.h }
-    WindowSetMinSize(SMALL_WIDTH, FULL_HEIGHT)
-    WindowSetMaxSize(SMALL_WIDTH, FULL_HEIGHT)
-    WindowSetSize(SMALL_WIDTH, FULL_HEIGHT)
-    WindowSetPosition(pos.x + size.w - SMALL_WIDTH, pos.y)
+    smallScreenRestoreSize.value = { width: size.width, height: size.height }
+    Window.SetMinSize(SMALL_WIDTH, FULL_HEIGHT)
+    Window.SetMaxSize(SMALL_WIDTH, FULL_HEIGHT)
+    Window.SetSize(SMALL_WIDTH, FULL_HEIGHT)
+    Window.SetPosition(pos.x + size.width - SMALL_WIDTH, pos.y)
   } else {
     // 退出小屏模式，恢复之前的大小和位置
-    WindowSetMinSize(0, 0)
-    WindowSetMaxSize(0, 0)
-    WindowSetSize(smallScreenRestoreSize.value.width, smallScreenRestoreSize.value.height)
-    WindowSetPosition(pos.x + SMALL_WIDTH - smallScreenRestoreSize.value.width, pos.y)
+    Window.SetMinSize(0, 0)
+    Window.SetMaxSize(0, 0)
+    Window.SetSize(smallScreenRestoreSize.value.width, smallScreenRestoreSize.value.height)
+    Window.SetPosition(pos.x + SMALL_WIDTH - smallScreenRestoreSize.value.width, pos.y)
     // 视频模式下不限制最小尺寸，允许用户自由缩放窗口
     if (!isVideoMode.value) {
-      WindowSetMinSize(FULL_WIDTH, FULL_HEIGHT)
+      Window.SetMinSize(FULL_WIDTH, FULL_HEIGHT)
     }
   }
 }
@@ -223,41 +223,41 @@ async function toggleMiniMode() {
   const wasSmallScreen = isSmallScreen.value
   isMiniMode.value = !isMiniMode.value
   if (isMiniMode.value) {
-    const pos = await WindowGetPosition()
-    const size = await WindowGetSize()
+    const pos = await Window.Position()
+    const size = await Window.Size()
     const currentWidth = wasSmallScreen ? 300 : 924
     const miniWidth = 300
     const newX = pos.x + currentWidth - miniWidth
     miniModeRestorePos.value = { x: pos.x, y: pos.y }
-    miniModeRestoreSize.value = { width: size.w, height: size.h }
+    miniModeRestoreSize.value = { width: size.width, height: size.height }
     miniModeRestoreAlwaysOnTop.value = alwaysOnTop.value
-    WindowSetPosition(newX, pos.y)
-    WindowSetSize(miniWidth, 60)
-    WindowSetMinSize(miniWidth, 60)
-    WindowSetMaxSize(miniWidth, 60)
+    Window.SetPosition(newX, pos.y)
+    Window.SetSize(miniWidth, 60)
+    Window.SetMinSize(miniWidth, 60)
+    Window.SetMaxSize(miniWidth, 60)
     alwaysOnTop.value = true
-    WindowSetAlwaysOnTop(true)
+    Window.SetAlwaysOnTop(true)
     setAlwaysOnTopState(true)
   } else {
     const restoreWidth = miniModeRestoreSize.value.width || 924
     const restoreHeight = miniModeRestoreSize.value.height || 568
-    WindowSetMinSize(0, 0)
-    WindowSetMaxSize(0, 0)
-    WindowSetSize(restoreWidth, restoreHeight)
-    WindowSetPosition(miniModeRestorePos.value.x, miniModeRestorePos.value.y)
+    Window.SetMinSize(0, 0)
+    Window.SetMaxSize(0, 0)
+    Window.SetSize(restoreWidth, restoreHeight)
+    Window.SetPosition(miniModeRestorePos.value.x, miniModeRestorePos.value.y)
     // 视频模式下不限制最小尺寸，允许用户自由缩放窗口
     if (!isVideoMode.value) {
-      WindowSetMinSize(restoreWidth, restoreHeight)
+      Window.SetMinSize(restoreWidth, restoreHeight)
     }
     alwaysOnTop.value = miniModeRestoreAlwaysOnTop.value
-    WindowSetAlwaysOnTop(alwaysOnTop.value)
+    Window.SetAlwaysOnTop(alwaysOnTop.value)
     setAlwaysOnTopState(alwaysOnTop.value)
   }
 }
 
 function toggleAlwaysOnTop() {
   alwaysOnTop.value = !alwaysOnTop.value
-  WindowSetAlwaysOnTop(alwaysOnTop.value)
+  Window.SetAlwaysOnTop(alwaysOnTop.value)
   setAlwaysOnTopState(alwaysOnTop.value)
 }
 
@@ -266,16 +266,16 @@ function minimize() {
     visualizer.stopVisualizer()
   }
   isMinimized.value = true
-  WindowMinimise()
+  Window.Minimise()
 }
 
 async function toggleMaximize() {
   isMaximized.value = !isMaximized.value
-  WindowToggleMaximise()
+  Window.ToggleMaximise()
 }
 
 function closeWindow() {
-  Quit()
+  Application.Quit()
 }
 
 function onWindowRestore() {
@@ -302,7 +302,7 @@ let minimizeCheckInterval: ReturnType<typeof setInterval> | null = null
 function startMinimizePolling() {
   if (minimizeCheckInterval) return
   minimizeCheckInterval = setInterval(async () => {
-    const isMin = await WindowIsMinimised()
+    const isMin = await Window.IsMinimised()
     if (isMin && !isMinimized.value) {
       isMinimized.value = true
       wasVideoPlaying.value = isVideoMode.value && audioPlayer.isPlaying.value
@@ -341,11 +341,11 @@ async function saveWindowState() {
   }
   windowStateSaveTimer = setTimeout(async () => {
     try {
-      const pos = await WindowGetPosition()
-      const size = await WindowGetSize()
+      const pos = await Window.Position()
+      const size = await Window.Size()
       // Only save if window is in a valid position (not off-screen)
       if (pos.x >= 0 && pos.y >= 0) {
-        await setWindowState({ x: pos.x, y: pos.y, width: size.w, height: size.h })
+        await setWindowState({ x: pos.x, y: pos.y, width: size.width, height: size.height })
       }
     } catch (e) {
       console.error('saveWindowState error:', e)
@@ -360,11 +360,11 @@ async function restoreWindowState() {
       // Validate position is on-screen (positive coordinates)
       // If saved position is off-screen, skip restore to prevent window auto-minimize
       if (state.x >= 0 && state.y >= 0) {
-        WindowSetPosition(state.x, state.y)
-        WindowSetSize(state.width, state.height)
+        Window.SetPosition(state.x, state.y)
+        Window.SetSize(state.width, state.height)
         // 视频模式下不设置最小尺寸限制，允许自由缩放
         if (!isVideoMode.value) {
-          WindowSetMinSize(FULL_WIDTH, FULL_HEIGHT)
+          Window.SetMinSize(FULL_WIDTH, FULL_HEIGHT)
         }
       }
     }
@@ -381,13 +381,13 @@ function startWindowStatePolling() {
   windowStateCheckInterval = setInterval(async () => {
     if (isMiniMode.value || isSmallScreen.value) return
     try {
-      const pos = await WindowGetPosition()
-      const size = await WindowGetSize()
-      if (pos.x !== lastX || pos.y !== lastY || size.w !== lastW || size.h !== lastH) {
+      const pos = await Window.Position()
+      const size = await Window.Size()
+      if (pos.x !== lastX || pos.y !== lastY || size.width !== lastW || size.height !== lastH) {
         lastX = pos.x
         lastY = pos.y
-        lastW = size.w
-        lastH = size.h
+        lastW = size.width
+        lastH = size.height
         saveWindowState()
       }
     } catch (e) {
@@ -431,7 +431,7 @@ function parseLyric(lrc: string): { time: number; text: string }[] {
 // ============== Load Lyric ==============
 async function loadLyric(lyricPath: string, artist: string, title: string, musicPath: string, dir: string, durationVal?: number) {
   try {
-    const result = await GetLyric(lyricPath, artist, title, musicPath, dir, durationVal || 0)
+    const result = await App.GetLyric(lyricPath, artist, title, musicPath, dir, durationVal || 0)
     lyricContent.value = result.content
     lyricLines.value = parseLyric(result.content)
     if (!result.lyricPath && result.content && playlistState.playlist.value[playlistState.currentIndex.value]) {
@@ -494,7 +494,7 @@ function loadTrack(index: number) {
     coverUrl.value = `${whttpAddr.value}/file?path=${encodeURIComponent(track.coverPath)}`
   } else {
     // 从网易云获取封面
-    GetCover(track.artist || '', track.title || '').then(coverPath => {
+    App.GetCover(track.artist || '', track.title || '').then(coverPath => {
       if (coverPath) {
         coverUrl.value = `${whttpAddr.value}/file?path=${encodeURIComponent(coverPath)}`
       } else {
@@ -539,7 +539,7 @@ function preloadNextCover() {
   if (nextTrack.coverPath) return
 
   // 异步预加载封面，不等待结果
-  GetCover(nextTrack.artist || '', nextTrack.title || '').then(coverPath => {
+  App.GetCover(nextTrack.artist || '', nextTrack.title || '').then(coverPath => {
     if (coverPath) {
       nextTrack.coverPath = coverPath
     }
@@ -632,9 +632,9 @@ function seekProgress(e: MouseEvent) {
 function toggleVideoFullscreen() {
   isVideoFullscreen.value = !isVideoFullscreen.value
   if (isVideoFullscreen.value) {
-    WindowFullscreen()
+    Window.Fullscreen()
   } else {
-    WindowUnfullscreen()
+    Window.UnFullscreen()
   }
 }
 
@@ -672,9 +672,9 @@ async function fitWindowToVideo() {
   const titlebarH = 30
 
   // WebView2 无边框窗口存在外框与内容区的偏移，通过当前窗口反算
-  const curSize = await WindowGetSize()
-  const insetW = curSize.w - window.innerWidth
-  const insetH = curSize.h - window.innerHeight
+  const curSize = await Window.Size()
+  const insetW = curSize.width - window.innerWidth
+  const insetH = curSize.height - window.innerHeight
 
   // 屏幕限制：不超过屏幕的 90%
   const screenW = window.screen.availWidth
@@ -698,13 +698,13 @@ async function fitWindowToVideo() {
   targetW = Math.max(targetW, 320)
   targetH = Math.max(targetH, 200)
 
-  const pos = await WindowGetPosition()
-  const size = await WindowGetSize()
-  const newX = pos.x + Math.round((size.w - targetW) / 2)
-  const newY = pos.y + Math.round((size.h - targetH) / 2)
+  const pos = await Window.Position()
+  const size = await Window.Size()
+  const newX = pos.x + Math.round((size.width - targetW) / 2)
+  const newY = pos.y + Math.round((size.height - targetH) / 2)
 
-  WindowSetSize(targetW, targetH)
-  WindowSetPosition(Math.max(0, newX), Math.max(0, newY))
+  Window.SetSize(targetW, targetH)
+  Window.SetPosition(Math.max(0, newX), Math.max(0, newY))
 }
 
 function onVideoLoadedmetadata(durationVal: number) {
@@ -876,7 +876,7 @@ function handleBeforeUnload() {
 // ============== Load Playlist ==============
 async function loadPlaylist() {
   const loadStart = Date.now()
-  LogMessage(`[前端] loadPlaylist 开始`)
+  App.LogMessage(`[前端] loadPlaylist 开始`)
   audioPlayer.pauseAndClear()
   audioPlayer.isPlaying.value = false
   audioPlayer.currentTime.value = 0
@@ -889,13 +889,13 @@ async function loadPlaylist() {
   if (!dir) {
     showSetupPrompt.value = true
     playlistState.clearPlaylist()
-    LogMessage(`[前端] loadPlaylist 完成 (无音乐目录) 耗时 ${Date.now() - loadStart}ms`)
+    App.LogMessage(`[前端] loadPlaylist 完成 (无音乐目录) 耗时 ${Date.now() - loadStart}ms`)
     return
   }
 
   if (dir === musicDir.value && playlistState.playlist.value.length > 0) {
     showSetupPrompt.value = false
-    LogMessage(`[前端] loadPlaylist 完成 (使用缓存) 耗时 ${Date.now() - loadStart}ms`)
+    App.LogMessage(`[前端] loadPlaylist 完成 (使用缓存) 耗时 ${Date.now() - loadStart}ms`)
     return
   }
 
@@ -906,18 +906,20 @@ async function loadPlaylist() {
   const url = 'http://localhost:19891/file'
   audioPlayer.setStreamUrl(url)
 
-  const result = await GetMediaFiles(dir)
-  playlistState.setPlaylist(result.files, result.isVideoMode)
+  const result = await App.GetMediaFiles(dir)
+
+  const files = result.files ?? []
+  playlistState.setPlaylist(files, result.isVideoMode)
   isVideoMode.value = result.isVideoMode
   // 视频模式下清除窗口尺寸限制
   if (result.isVideoMode) {
-    WindowSetMinSize(0, 0)
-    WindowSetMaxSize(0, 0)
+    Window.SetMinSize(0, 0)
+    Window.SetMaxSize(0, 0)
   }
   const scanElapsed = Date.now() - loadStart
-  LogMessage(`[前端] GetMediaFiles 扫描完成，共 ${result.files.length} 个文件 (耗时 ${scanElapsed}ms)`)
+  App.LogMessage(`[前端] GetMediaFiles 扫描完成，共 ${files.length} 个文件 (耗时 ${scanElapsed}ms)`)
 
-  if (result.files.length > 0) {
+  if (files.length > 0) {
     playlistState.currentIndex.value = 0
     await nextTick()
     loadTrack(0)
@@ -928,13 +930,13 @@ async function loadPlaylist() {
   } else {
     showSetupPrompt.value = true
   }
-  LogMessage(`[前端] loadPlaylist 完成 总耗时 ${Date.now() - loadStart}ms`)
+  App.LogMessage(`[前端] loadPlaylist 完成 总耗时 ${Date.now() - loadStart}ms`)
 }
 
 // ============== Select Music Folder ==============
 async function selectMusicFolder() {
   try {
-    const path = await SelectMusicFolder()
+    const path = await App.SelectMusicFolder()
     if (!path) return
 
     audioPlayer.pauseAndClear()
@@ -956,16 +958,18 @@ async function selectMusicFolder() {
     // 使用固定 URL
     audioPlayer.setStreamUrl('http://localhost:19891/file')
 
-    const result = await GetMediaFiles(path)
-    playlistState.setPlaylist(result.files, result.isVideoMode)
+    const result = await App.GetMediaFiles(path)
+
+    const files = result.files ?? []
+    playlistState.setPlaylist(files, result.isVideoMode)
     isVideoMode.value = result.isVideoMode
     // 视频模式下清除窗口尺寸限制
     if (result.isVideoMode) {
-      WindowSetMinSize(0, 0)
-      WindowSetMaxSize(0, 0)
+      Window.SetMinSize(0, 0)
+      Window.SetMaxSize(0, 0)
     }
 
-    if (result.files.length > 0) {
+    if (files.length > 0) {
       playlistState.currentIndex.value = 0
       await nextTick()
       if (result.isVideoMode) {
@@ -985,21 +989,22 @@ async function refreshPlaylist() {
   if (!musicDir.value) return
 
   try {
-    const result = await GetMediaFiles(musicDir.value)
-    playlistState.setPlaylist(result.files, result.isVideoMode)
+    const result = await App.GetMediaFiles(musicDir.value)
+    const files = result.files ?? []
+    playlistState.setPlaylist(files, result.isVideoMode)
     isVideoMode.value = result.isVideoMode
     // 视频模式下清除窗口尺寸限制
     if (result.isVideoMode) {
-      WindowSetMinSize(0, 0)
-      WindowSetMaxSize(0, 0)
+      Window.SetMinSize(0, 0)
+      Window.SetMaxSize(0, 0)
     }
 
     // 如果当前播放的曲目已不存在，重置
-    if (playlistState.currentIndex.value >= result.files.length) {
+    if (playlistState.currentIndex.value >= files.length) {
       playlistState.currentIndex.value = 0
     }
 
-    if (result.files.length > 0 && playlistState.currentIndex.value < result.files.length) {
+    if (files.length > 0 && playlistState.currentIndex.value < files.length) {
       loadTrack(playlistState.currentIndex.value)
     }
   } catch (e) {
@@ -1026,13 +1031,13 @@ async function clearCache() {
       audioPlayer.isPlaying.value = false
       isVideoMode.value = false
       alwaysOnTop.value = false
-      WindowSetAlwaysOnTop(false)
+      Window.SetAlwaysOnTop(false)
       setAlwaysOnTopState(false)
       audioPlayer.setVolume(100)
       playlistState.playMode.value = 'sequence'
       coverUrl.value = ''
       // 清理缩略图缓存
-      await ClearThumbnails()
+      await App.ClearThumbnails()
       resolve()
     }
   })
@@ -1040,7 +1045,7 @@ async function clearCache() {
 
 // ============== Open Cache Folder ==============
 async function openCacheFolder() {
-  await OpenCacheFolder()
+  await App.OpenCacheFolder()
 }
 
 // ============== Watch video mode ==============
@@ -1048,8 +1053,8 @@ watch(isVideoMode, (newVal) => {
   if (newVal) {
     nextTick(() => {
       // 视频模式下清除窗口尺寸限制，允许自由缩放
-      WindowSetMinSize(0, 0)
-      WindowSetMaxSize(0, 0)
+      Window.SetMinSize(0, 0)
+      Window.SetMaxSize(0, 0)
     })
   }
 })
@@ -1075,31 +1080,31 @@ watch(() => audioPlayer.currentTime.value, () => {
 // ============== onMounted ==============
 onMounted(async () => {
   const mountStart = Date.now()
-  LogMessage(`[前端] onMounted 开始`)
+  App.LogMessage(`[前端] onMounted 开始`)
   let stepStart = Date.now()
   visualizer.setupAnalyser(audioPlayer.audio)
-  LogMessage(`[前端]   - setupAnalyser 耗时: ${Date.now() - stepStart}ms`)
+  App.LogMessage(`[前端]   - setupAnalyser 耗时: ${Date.now() - stepStart}ms`)
   stepStart = Date.now()
   await nextTick()
-  LogMessage(`[前端]   - nextTick 耗时: ${Date.now() - stepStart}ms`)
+  App.LogMessage(`[前端]   - nextTick 耗时: ${Date.now() - stepStart}ms`)
   stepStart = Date.now()
   await theme.initTheme()
-  LogMessage(`[前端]   - initTheme 耗时: ${Date.now() - stepStart}ms`)
+  App.LogMessage(`[前端]   - initTheme 耗时: ${Date.now() - stepStart}ms`)
   stepStart = Date.now()
   const savedOnTop = await getAlwaysOnTop()
   alwaysOnTop.value = savedOnTop
-  WindowSetAlwaysOnTop(savedOnTop)
-  LogMessage(`[前端]   - alwaysOnTop 耗时: ${Date.now() - stepStart}ms`)
+  Window.SetAlwaysOnTop(savedOnTop)
+  App.LogMessage(`[前端]   - alwaysOnTop 耗时: ${Date.now() - stepStart}ms`)
   stepStart = Date.now()
-  whttpAddr.value = await GetWhttpAddr()
-  LogMessage(`[前端]   - whttpAddr: ${whttpAddr.value}`)
-  LogMessage(`[前端]   - GetWhttpAddr 耗时: ${Date.now() - stepStart}ms`)
+  whttpAddr.value = await App.GetWhttpAddr()
+  App.LogMessage(`[前端]   - whttpAddr: ${whttpAddr.value}`)
+  App.LogMessage(`[前端]   - GetWhttpAddr 耗时: ${Date.now() - stepStart}ms`)
   stepStart = Date.now()
   audioPlayer.initVolume()
   playlistState.initPlayMode()
   playlistState.videoResolutions.value = await getVideoResolutions()
   await restorePlayState()
-  LogMessage(`[前端]   - 播放状态恢复 耗时: ${Date.now() - stepStart}ms`)
+  App.LogMessage(`[前端]   - 播放状态恢复 耗时: ${Date.now() - stepStart}ms`)
   stepStart = Date.now()
   loadPlaylist()
   startMinimizePolling()
@@ -1111,7 +1116,7 @@ onMounted(async () => {
   window.addEventListener('beforeunload', handleBeforeUnload)
   window.addEventListener('wheel', handleWheel)
   const mountElapsed = Date.now() - mountStart
-  LogMessage(`[前端] onMounted 完成，界面已渲染 (耗时 ${mountElapsed}ms)`)
+  App.LogMessage(`[前端] onMounted 完成，界面已渲染 (耗时 ${mountElapsed}ms)`)
 })
 
 // ============== onUnmounted ==============

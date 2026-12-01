@@ -21,7 +21,7 @@ import (
 
 	"github.com/dhowden/tag"
 	"github.com/wyzzgzhdcxy/wcj-go-common/whttp"
-	wailsruntime "github.com/wailsapp/wails/v2/pkg/runtime"
+	"github.com/wailsapp/wails/v3/pkg/application"
 )
 
 // App struct
@@ -43,7 +43,7 @@ func NewApp() *App {
 
 // startup is called when the app starts. The context is saved
 // so we can call the runtime methods
-func (a *App) startup(ctx context.Context) {
+func (a *App) ServiceStartup(ctx context.Context, _ application.ServiceOptions) error {
 	a.ctx = ctx
 	elapsed := time.Since(a.startTime)
 	log.Printf("[启动] Wails startup 完成 耗时: %s", elapsed)
@@ -72,24 +72,30 @@ func (a *App) startup(ctx context.Context) {
 
 	// 打印背景图片路径用于调试
 	log.Printf("[调试] 背景图片路径: %s", filepath.Join(getThemeDir(), "background.png"))
+	return nil
 }
 
 // activateWindow 激活并置顶窗口
 func (a *App) activateWindow() {
-	if a.ctx == nil {
-		log.Printf("[单例] context 为空，无法激活窗口")
+	app := application.Get()
+	if app == nil {
+		log.Printf("[单例] 应用实例为空，无法激活窗口")
+		return
+	}
+	win, ok := app.Window.Get("main")
+	if !ok || win == nil {
+		log.Printf("[单例] 找不到窗口，无法激活")
 		return
 	}
 
-	// 使用 Wails runtime 激活窗口
-	wailsruntime.WindowUnminimise(a.ctx)
-	wailsruntime.WindowShow(a.ctx)
-	wailsruntime.WindowSetAlwaysOnTop(a.ctx, true)
+	win.UnMinimise()
+	win.Show()
+	win.SetAlwaysOnTop(true)
 	log.Printf("[单例] 窗口已激活并置顶")
 
 	// 延迟取消置顶，确保用户能看到窗口
 	time.AfterFunc(800*time.Millisecond, func() {
-		wailsruntime.WindowSetAlwaysOnTop(a.ctx, false)
+		win.SetAlwaysOnTop(false)
 		log.Printf("[单例] 取消置顶")
 	})
 }
@@ -115,9 +121,14 @@ func (a *App) GetWhttpAddr() string {
 
 // SelectMusicFolder opens a native folder picker dialog
 func (a *App) SelectMusicFolder() string {
-	dirPath, err := wailsruntime.OpenDirectoryDialog(a.ctx, wailsruntime.OpenDialogOptions{
-		Title: "选择音乐文件夹",
-	})
+	if application.Get() == nil {
+		return ""
+	}
+	dirPath, err := application.Get().Dialog.OpenFileWithOptions(&application.OpenFileDialogOptions{
+		Title:                "选择音乐文件夹",
+		CanChooseDirectories: true,
+		CanChooseFiles:       false,
+	}).PromptForSingleSelection()
 	if err != nil {
 		log.Printf("[SelectMusicFolder] 选择取消或失败: %v", err)
 		return ""

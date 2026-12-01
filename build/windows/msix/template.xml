@@ -1,0 +1,54 @@
+<?xml version="1.0" encoding="utf-8"?>
+<MsixPackagingToolTemplate
+    xmlns="http://schemas.microsoft.com/msix/packaging/msixpackagingtool/template/2022">
+    <Settings
+        AllowTelemetry="false"
+        ApplyACLsToPackageFiles="true"
+        GenerateCommandLineFile="true"
+        AllowPromptForPassword="false">
+    </Settings>
+    <Installer
+        Path="winget-mgr.exe"
+        Arguments=""
+        InstallLocation="C:\Program Files\My Company\软件管家">
+    </Installer>
+    <PackageInformation
+        PackageName="软件管家"
+        PackageDisplayName="软件管家"
+        PublisherName="CN=My Company"
+        PublisherDisplayName="My Company"
+        Version="1.0.0.0"
+        PackageDescription="软件管家：发现 / 安装 / 更新 / 管理 Windows 软件">
+        <Capabilities>
+            <Capability Name="runFullTrust" />
+            
+        </Capabilities>
+        <Applications>
+            <Application
+                Id="com.wangchaojun.wingetmgr"
+                Description="软件管家：发现 / 安装 / 更新 / 管理 Windows 软件"
+                DisplayName="软件管家"
+                ExecutableName="winget-mgr.exe"
+                EntryPoint="Windows.FullTrustApplication">
+                
+            </Application>
+        </Applications>
+        <Resources>
+            <Resource Language="en-us" />
+        </Resources>
+        <Dependencies>
+            <TargetDeviceFamily Name="Windows.Desktop" MinVersion="10.0.17763.0" MaxVersionTested="10.0.19041.0" />
+        </Dependencies>
+        <Properties>
+            <Framework>false</Framework>
+            <DisplayName>软件管家</DisplayName>
+            <PublisherDisplayName>My Company</PublisherDisplayName>
+            <Description>软件管家：发现 / 安装 / 更新 / 管理 Windows 软件</Description>
+            <Logo>Assets\AppIcon.png</Logo>
+        </Properties>
+    </PackageInformation>
+    <SaveLocation PackagePath="winget-mgr.msix" />
+    <PackageIntegrity>
+        <CertificatePath></CertificatePath>
+    </PackageIntegrity>
+</MsixPackagingToolTemplate>

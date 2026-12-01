@@ -1,5 +1,5 @@
 import { ref } from 'vue'
-import { SaveBgImage, SaveSettings, GetSettings, GetWhttpAddr, GetThemeBgPath } from '../../wailsjs/go/main/App'
+import { App } from '../../bindings/my_music'
 
 export function useTheme() {
   // Background
@@ -9,9 +9,9 @@ export function useTheme() {
 
   // Build background image URL from whttp server
   async function buildBgImageUrl(): Promise<string> {
-    const whttpAddr = await GetWhttpAddr()
+    const whttpAddr = await App.GetWhttpAddr()
     console.log('[useTheme] GetWhttpAddr result:', whttpAddr)
-    const themeBgPath = await GetThemeBgPath()
+    const themeBgPath = await App.GetThemeBgPath()
     console.log('[useTheme] GetThemeBgPath result:', themeBgPath)
     if (!whttpAddr || !themeBgPath) return ''
     return `${whttpAddr}/file?path=${encodeURIComponent(themeBgPath)}&t=${Date.now()}`
@@ -37,7 +37,7 @@ export function useTheme() {
       lyricsColor: lyricsColor.value,
       bgImageEnabled: bgImageEnabled.value
     }
-    await SaveSettings(JSON.stringify(settings))
+    await App.SaveSettings(JSON.stringify(settings))
   }
 
   // Update methods
@@ -90,7 +90,7 @@ export function useTheme() {
         const reader = new FileReader()
         reader.onload = async (ev) => {
           const dataUrl = ev.target?.result as string
-          const hasBg = await SaveBgImage(dataUrl)
+          const hasBg = await App.SaveBgImage(dataUrl)
           if (hasBg) {
             bgImage.value = await buildBgImageUrl()
             bgImageEnabled.value = true
@@ -110,7 +110,7 @@ export function useTheme() {
 
   async function initTheme(): Promise<void> {
     // Load settings from file
-    const savedSettings = await GetSettings()
+    const savedSettings = await App.GetSettings()
     if (savedSettings) {
       const settings = JSON.parse(savedSettings)
       if (settings.bgColor) bgColor.value = settings.bgColor
