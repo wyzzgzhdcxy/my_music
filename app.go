@@ -48,10 +48,10 @@ func (a *App) ServiceStartup(ctx context.Context, _ application.ServiceOptions) 
 	elapsed := time.Since(a.startTime)
 	log.Printf("[启动] Wails startup 完成 耗时: %s", elapsed)
 
-	// 初始化歌词数据库
-	dataDir := getDataDir()
+	// 初始化歌词数据库：库文件放统一数据目录（D:\myData\lyrics.db），
+	// 缓存/歌词/封面等其余数据仍在 getDataDir()。
 	var err error
-	a.lyricDB, err = openLyricDB(dataDir)
+	a.lyricDB, err = openLyricDB(lyricDBDir())
 	if err != nil {
 		log.Printf("[启动] 歌词数据库初始化失败: %v", err)
 	} else {
