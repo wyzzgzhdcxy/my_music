@@ -7,7 +7,7 @@ import (
 	"net/http"
 	"time"
 
-	myUtil "github.com/wyzzgzhdcxy/wcj-go-common/utils"
+	myUtil "my_music/internal/wcj-go-common/utils"
 	"github.com/wailsapp/wails/v3/pkg/application"
 )
 

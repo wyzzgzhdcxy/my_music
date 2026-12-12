@@ -6,7 +6,7 @@ import (
 	"os"
 	"path/filepath"
 
-	"github.com/wyzzgzhdcxy/wcj-go-common/core"
+	"my_music/internal/wcj-go-common/core"
 
 	_ "modernc.org/sqlite"
 )

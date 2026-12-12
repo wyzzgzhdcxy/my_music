@@ -20,7 +20,7 @@ import (
 	"time"
 
 	"github.com/dhowden/tag"
-	"github.com/wyzzgzhdcxy/wcj-go-common/whttp"
+	"my_music/internal/wcj-go-common/whttp"
 	"github.com/wailsapp/wails/v3/pkg/application"
 )
 
