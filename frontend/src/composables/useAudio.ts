@@ -26,12 +26,20 @@ export function useAudio(callbacks: AudioCallbacks = {}) {
   // Stream URL
   const streamUrl = ref('')
 
-  // Last save play state time
-  let lastSavePlayState = 0
-  const SAVE_PLAY_STATE_INTERVAL = 5000
+  // 主动清空音源时不弹错误提示；加载超时兜底保证 isAudioLoading 能复位。
+  let intentionalClear = false
+  let loadTimeout: ReturnType<typeof setTimeout> | null = null
+
+  function clearLoadTimeout() {
+    if (loadTimeout !== null) {
+      clearTimeout(loadTimeout)
+      loadTimeout = null
+    }
+  }
 
   // Audio events
   audio.addEventListener('loadedmetadata', () => {
+    clearLoadTimeout()
     isAudioLoading.value = false
     duration.value = audio.duration
     callbacks.onLoadedMetadata?.(audio.duration)
@@ -56,10 +64,15 @@ export function useAudio(callbacks: AudioCallbacks = {}) {
     callbacks.onPause?.()
   })
 
-  audio.addEventListener('error', (e) => {
-    // 忽略所有错误，loading状态的错误不应该弹出toast
-    // 真正的加载失败会在loadedmetadata超时或其他机制处理
+  audio.addEventListener('error', () => {
+    clearLoadTimeout()
     isAudioLoading.value = false
+    if (intentionalClear || !audio.src) {
+      intentionalClear = false
+      return
+    }
+    // 真正加载失败要上报，App.vue 里的失败提示才不会成为死代码。
+    callbacks.onError?.('音频加载失败')
   })
 
   // Set stream URL
@@ -70,12 +83,22 @@ export function useAudio(callbacks: AudioCallbacks = {}) {
   // Load track
   function loadTrack(trackPath: string) {
     if (!streamUrl.value) return
+    clearLoadTimeout()
+    intentionalClear = false
     isAudioLoading.value = true
     const src = `${streamUrl.value}?path=${encodeURIComponent(trackPath)}`
     audio.src = src
     audio.load()
     currentTime.value = 0
     duration.value = 0
+    // 某些损坏文件既不触发 loadedmetadata 也不触发 error，超时后复位并提示。
+    loadTimeout = setTimeout(() => {
+      loadTimeout = null
+      if (isAudioLoading.value) {
+        isAudioLoading.value = false
+        callbacks.onError?.('音频加载超时')
+      }
+    }, 8000)
   }
 
   // Playback controls
@@ -103,13 +126,13 @@ export function useAudio(callbacks: AudioCallbacks = {}) {
   function setVolume(vol: number) {
     volume.value = vol
     audio.volume = vol / 100
-    setVolumeDB(vol)
+    void setVolumeDB(vol).catch(() => {})
   }
 
   function toggleMute() {
     volume.value = volume.value > 0 ? 0 : 100
     audio.volume = volume.value / 100
-    setVolumeDB(volume.value)
+    void setVolumeDB(volume.value).catch(() => {})
   }
 
   // Initialize volume from storage
@@ -121,6 +144,8 @@ export function useAudio(callbacks: AudioCallbacks = {}) {
 
   // Pause and clear
   function pauseAndClear() {
+    clearLoadTimeout()
+    intentionalClear = true
     audio.pause()
     audio.src = ''
     isPlaying.value = false

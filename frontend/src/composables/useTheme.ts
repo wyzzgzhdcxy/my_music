@@ -10,9 +10,7 @@ export function useTheme() {
   // Build background image URL from whttp server
   async function buildBgImageUrl(): Promise<string> {
     const whttpAddr = await App.GetWhttpAddr()
-    console.log('[useTheme] GetWhttpAddr result:', whttpAddr)
     const themeBgPath = await App.GetThemeBgPath()
-    console.log('[useTheme] GetThemeBgPath result:', themeBgPath)
     if (!whttpAddr || !themeBgPath) return ''
     return `${whttpAddr}/file?path=${encodeURIComponent(themeBgPath)}&t=${Date.now()}`
   }
@@ -25,9 +23,11 @@ export function useTheme() {
   const titlebarColor = ref('rgba(255, 255, 255, 0.3)')
   const lyricsColor = ref('rgba(255, 255, 255, 0.3)')
 
-  // Save all settings to file
-  async function saveSettings() {
-    const settings = {
+  // 颜色选择器拖动时 input 事件非常密集，防抖后只写一次 settings.json。
+  let saveTimer: ReturnType<typeof setTimeout> | null = null
+
+  function currentSettings() {
+    return {
       bgColor: bgColor.value,
       btnColor: btnColor.value,
       vizColor: vizColor.value,
@@ -37,7 +37,29 @@ export function useTheme() {
       lyricsColor: lyricsColor.value,
       bgImageEnabled: bgImageEnabled.value
     }
-    await App.SaveSettings(JSON.stringify(settings))
+  }
+
+  function writeSettings() {
+    void App.SaveSettings(JSON.stringify(currentSettings())).catch((e) => {
+      console.error('[useTheme] 保存设置失败:', e)
+    })
+  }
+
+  function saveSettings() {
+    if (saveTimer !== null) clearTimeout(saveTimer)
+    saveTimer = setTimeout(() => {
+      saveTimer = null
+      writeSettings()
+    }, 200)
+  }
+
+  // 页面卸载/退出前把尚未落盘的改动立刻写出去。
+  function flushSettings() {
+    if (saveTimer !== null) {
+      clearTimeout(saveTimer)
+      saveTimer = null
+    }
+    writeSettings()
   }
 
   // Update methods
@@ -124,9 +146,7 @@ export function useTheme() {
     }
     // Load background image if enabled
     if (bgImageEnabled.value) {
-      const bgUrl = await buildBgImageUrl()
-      console.log('[useTheme] bgImageEnabled:', bgImageEnabled.value, 'bgUrl:', bgUrl)
-      bgImage.value = bgUrl
+      bgImage.value = await buildBgImageUrl()
     }
   }
 
@@ -163,6 +183,7 @@ export function useTheme() {
     updateBgImageEnabled,
     saveBgImage,
     initTheme,
-    resetTheme
+    resetTheme,
+    flushSettings
   }
 }

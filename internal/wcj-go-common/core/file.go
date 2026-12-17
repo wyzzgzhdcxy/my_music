@@ -35,7 +35,7 @@ func MkDirAll(perm os.FileMode, filepathList ...string) {
 	for _, fp := range filepathList {
 		err := os.MkdirAll(fp, perm)
 		if err != nil {
-			log.Printf("创建文件失败:", fp, "，错误信息", err)
+			log.Printf("创建文件失败: %s，错误信息: %v", fp, err)
 		}
 	}
 	fmt.Printf("目录创建成功:%v\n", filepathList)

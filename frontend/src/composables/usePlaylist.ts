@@ -20,9 +20,6 @@ export function usePlaylist() {
   const playlist = ref<MediaFile[]>([])
   const currentIndex = ref(0)
 
-  // 已发现有内嵌歌词的曲目路径集合
-  const embeddedLyricPaths = ref(new Set<string>())
-
   // Play mode
   const playMode = ref<'sequence' | 'loop' | 'random'>('sequence')
   const playModeTitle = computed(() => {
@@ -99,7 +96,14 @@ export function usePlaylist() {
     const idx = currentFilteredIndex.value
     let newIdx: number
     if (playMode.value === 'random') {
-      newIdx = Math.floor(Math.random() * filtered.length)
+      // 排除当前曲目，避免随机模式连续抽中同一首
+      if (filtered.length === 1) {
+        newIdx = 0
+      } else {
+        do {
+          newIdx = Math.floor(Math.random() * filtered.length)
+        } while (newIdx === idx)
+      }
     } else {
       newIdx = (idx + 1) % filtered.length
     }
@@ -116,7 +120,7 @@ export function usePlaylist() {
     const modes: Array<'sequence' | 'loop' | 'random'> = ['sequence', 'loop', 'random']
     const idx = modes.indexOf(playMode.value)
     playMode.value = modes[(idx + 1) % modes.length]
-    setPlayModeDB(playMode.value)
+    void setPlayModeDB(playMode.value).catch(() => {})
   }
 
   async function initPlayMode() {
@@ -141,7 +145,6 @@ export function usePlaylist() {
   return {
     playlist,
     currentIndex,
-    embeddedLyricPaths,
     playMode,
     playModeTitle,
     videoResolutions,

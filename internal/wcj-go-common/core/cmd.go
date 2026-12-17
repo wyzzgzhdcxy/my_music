@@ -38,7 +38,7 @@ func Open(url string) {
 	cmd := exec.Command("explorer", url)
 	err := cmd.Start()
 	if err != nil {
-		log.Printf(err.Error())
+		log.Print(err.Error())
 	}
 }
 

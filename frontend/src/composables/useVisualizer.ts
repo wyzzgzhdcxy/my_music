@@ -31,8 +31,7 @@ export function useVisualizer() {
     if (timestamp - lastVizUpdate >= VIZ_UPDATE_INTERVAL) {
       lastVizUpdate = timestamp
       if (analyserNode && frequencyData) {
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        analyserNode.getByteFrequencyData(frequencyData as any)
+        analyserNode.getByteFrequencyData(frequencyData)
         visualizerBars.value = Array.from(frequencyData).slice(0, 32)
       }
     }

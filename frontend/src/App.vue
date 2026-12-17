@@ -1,7 +1,7 @@
 <script lang="ts" setup>
 import { ref, onMounted, onUnmounted, computed, watch, nextTick } from 'vue'
 import { App } from '../bindings/my_music'
-import { Application, Window } from '@wailsio/runtime'
+import { Window } from '@wailsio/runtime'
 import PlaylistPanel from './components/PlaylistPanel.vue'
 import MenuPanel from './components/MenuPanel.vue'
 import VideoPlayer from './components/VideoPlayer.vue'
@@ -14,7 +14,7 @@ import {
   getMusicDir, setMusicDir,
   getPlayState, setPlayState,
   getVideoResolutions, setVideoResolution,
-  getCloseDB, getWindowState, setWindowState
+  getWindowState, setWindowState
 } from './composables/useStorage'
 
 // ============== Composables ==============
@@ -41,8 +41,11 @@ const audioPlayer = useAudio({
   onLoadedMetadata: () => {
     const track = playlistState.playlist.value[playlistState.currentIndex.value]
     if (track && !track.isVideo) {
-      loadLyric(track.lyricPath || '', track.artist || '', track.title || '', track.path, musicDir.value, audioPlayer.duration.value)
+      loadLyric(track.lyricPath || '', track.artist || '', track.title || '', track.path, audioPlayer.duration.value)
     }
+  },
+  onTimeUpdate: () => {
+    maybeSavePlayState()
   }
 })
 
@@ -71,7 +74,6 @@ function showToastMsg(msg: string, type: 'success' | 'error' = 'success') {
 }
 
 // Lyric
-const lyricContent = ref('')
 const lyricLines = ref<{ time: number; text: string }[]>([])
 const embeddedLyricPaths = ref(new Set<string>())
 
@@ -187,13 +189,18 @@ const volumeIcon = computed(() => {
   return 'vol-high'
 })
 
+// 进度百分比：duration 为 0 时给 0，避免算出 NaN% 的无效样式。
+const progressPercent = computed(() => {
+  const d = audioPlayer.duration.value
+  return d > 0 ? Math.min(100, audioPlayer.currentTime.value / d * 100) : 0
+})
+
 // ============== Window Controls ==============
 function toggleMenu() {
   showMenu.value = !showMenu.value
 }
 
 async function toggleSmallScreen() {
-  const wasSmallScreen = isSmallScreen.value
   isSmallScreen.value = !isSmallScreen.value
 
   const pos = await Window.Position()
@@ -274,8 +281,87 @@ async function toggleMaximize() {
   Window.ToggleMaximise()
 }
 
+// 退出标记：保证清理与退出请求都只做一次，避免重复点击关闭按钮。
+let quitting = false
+// 持有退出请求的 <img> 引用，防止请求被 GC 提前取消。
+let quitBeacon: HTMLImageElement | null = null
+// 异步请求序号：快速切歌时丢弃过期响应，避免封面/歌词串到下一首。
+let coverRequestId = 0
+let lyricRequestId = 0
+
+/**
+ * 退出前的前端清理：全部同步完成，且不再发起 Window.* 等运行时调用。
+ * 关键是先停掉两个轮询定时器（200ms / 1000ms 各一次 IPC），
+ * 否则 WebView2 销毁过程中仍有调用打向正在销毁的窗口，容易造成死锁。
+ */
+function prepareForQuit() {
+  if (quitting) return
+  quitting = true
+
+  stopMinimizePolling()
+  stopWindowStatePolling()
+  if (windowStateSaveTimer) {
+    clearTimeout(windowStateSaveTimer)
+    windowStateSaveTimer = null
+  }
+  if (toastTimer !== null) {
+    clearTimeout(toastTimer)
+    toastTimer = null
+  }
+
+  // 必须先保存播放状态再清音频：pauseAndClear() 会把 audio.src 置空、
+  // currentTime 归零，顺序反了退出后恢复播放就会从头开始。
+  void saveCurrentPlayState().catch(() => {})
+
+  visualizer.stopVisualizer()
+  visualizer.cleanup()
+  audioPlayer.pauseAndClear()
+  audioPlayer.cleanup()
+
+  window.removeEventListener('keydown', handleKeydown)
+  window.removeEventListener('focus', handleWindowFocus)
+  window.removeEventListener('beforeunload', handleBeforeUnload)
+  window.removeEventListener('wheel', handleWheel)
+  // 不再 setTimeout 关闭 IndexedDB：进程会在百毫秒内结束，
+  // 由 WebView2 进程退出时自动释放，延后 close 反而会打断异步写入。
+}
+
 function closeWindow() {
-  Application.Quit()
+  if (quitting) return
+
+  // 1. 退出信号走本地 HTTP /quit，而不是 Wails binding。
+  //    binding 是 WebView2→Go 的同步 IPC，Go 侧在它的返回路径上销毁
+  //    WebView2 就是「自毁」；普通 HTTP 请求没有这个约束，也不会阻塞 UI 线程。
+  //    keepalive 保证即便页面随后被卸载，请求仍会送达；不 await。
+  // whttpAddr 已含本次启动的随机路径令牌与动态端口，不再硬编码 19891。
+  const base = whttpAddr.value
+  const quitUrl = `${base}/quit?t=${Date.now()}`
+  if (base) {
+    try {
+      void fetch(quitUrl, { mode: 'no-cors', keepalive: true }).catch(() => {})
+    } catch {
+      // 忽略
+    }
+  }
+  // 图片通道兜底：WebView2 对 fetch 的 mixed-content / CSP 限制比 <img src>
+  // 更严，而 <img src> 已被本项目用于加载封面，是确定可用的通道。
+  // 持有引用避免请求被 GC 提前取消；Go 侧 quitOnce 保证重复请求只退出一次。
+  if (base) {
+    try {
+      quitBeacon = new Image()
+      quitBeacon.src = quitUrl
+    } catch {
+      // 忽略
+    }
+  }
+
+  // 2. 前端清理（停轮询、停音频/可视化、移除监听、保存状态）
+  prepareForQuit()
+
+  // 3. 兜底：HTTP 通道异常时改走 binding（Go 侧 fastExitOnce 保证只退出一次）
+  setTimeout(() => {
+    void App.Quit().catch(() => {})
+  }, 150)
 }
 
 function onWindowRestore() {
@@ -301,27 +387,37 @@ let minimizeCheckInterval: ReturnType<typeof setInterval> | null = null
 
 function startMinimizePolling() {
   if (minimizeCheckInterval) return
+  let inFlight = false
   minimizeCheckInterval = setInterval(async () => {
-    const isMin = await Window.IsMinimised()
-    if (isMin && !isMinimized.value) {
-      isMinimized.value = true
-      wasVideoPlaying.value = isVideoMode.value && audioPlayer.isPlaying.value
-      if (audioPlayer.isPlaying.value) {
-        visualizer.stopVisualizer()
+    // 退出中或上一次 IPC 未返回时不再叠加调用（原实现 200ms 一次且无防重入）
+    if (quitting || inFlight) return
+    inFlight = true
+    try {
+      const isMin = await Window.IsMinimised()
+      if (isMin && !isMinimized.value) {
+        isMinimized.value = true
+        wasVideoPlaying.value = isVideoMode.value && audioPlayer.isPlaying.value
+        if (audioPlayer.isPlaying.value) {
+          visualizer.stopVisualizer()
+        }
+      } else if (!isMin && isMinimized.value) {
+        isMinimized.value = false
+        if (audioPlayer.isPlaying.value) {
+          visualizer.startVisualizer()
+        }
+        if (wasVideoPlaying.value && isVideoMode.value) {
+          nextTick(() => {
+            videoPlayerRef.value?.play()
+          })
+          wasVideoPlaying.value = false
+        }
       }
-    } else if (!isMin && isMinimized.value) {
-      isMinimized.value = false
-      if (audioPlayer.isPlaying.value) {
-        visualizer.startVisualizer()
-      }
-      if (wasVideoPlaying.value && isVideoMode.value) {
-        nextTick(() => {
-          videoPlayerRef.value?.play()
-        })
-        wasVideoPlaying.value = false
-      }
+    } catch {
+      // 窗口销毁过程中 IPC 失败属正常，忽略
+    } finally {
+      inFlight = false
     }
-  }, 200)
+  }, 400)
 }
 
 function stopMinimizePolling() {
@@ -378,8 +474,10 @@ let windowStateCheckInterval: ReturnType<typeof setInterval> | null = null
 function startWindowStatePolling() {
   if (windowStateCheckInterval) return
   let lastX = 0, lastY = 0, lastW = 0, lastH = 0
+  let inFlight = false
   windowStateCheckInterval = setInterval(async () => {
-    if (isMiniMode.value || isSmallScreen.value) return
+    if (quitting || inFlight || isMiniMode.value || isSmallScreen.value) return
+    inFlight = true
     try {
       const pos = await Window.Position()
       const size = await Window.Size()
@@ -388,12 +486,14 @@ function startWindowStatePolling() {
         lastY = pos.y
         lastW = size.width
         lastH = size.height
-        saveWindowState()
+        void saveWindowState().catch(() => {})
       }
-    } catch (e) {
-      // ignore
+    } catch {
+      // 窗口销毁过程中 IPC 失败属正常，忽略
+    } finally {
+      inFlight = false
     }
-  }, 1000)
+  }, 2000)
 }
 
 function stopWindowStatePolling() {
@@ -429,19 +529,24 @@ function parseLyric(lrc: string): { time: number; text: string }[] {
 }
 
 // ============== Load Lyric ==============
-async function loadLyric(lyricPath: string, artist: string, title: string, musicPath: string, dir: string, durationVal?: number) {
+async function loadLyric(lyricPath: string, artist: string, title: string, musicPath: string, durationVal?: number) {
+  const reqId = ++lyricRequestId
+  const targetPath = musicPath
   try {
-    const result = await App.GetLyric(lyricPath, artist, title, musicPath, dir, durationVal || 0)
-    lyricContent.value = result.content
+    const result = await App.GetLyric(lyricPath, artist, title, musicPath, durationVal || 0)
+    // 已经切歌/退出，丢弃过期响应，否则会显示上一首的歌词
+    if (reqId !== lyricRequestId) return
     lyricLines.value = parseLyric(result.content)
-    if (!result.lyricPath && result.content && playlistState.playlist.value[playlistState.currentIndex.value]) {
-      embeddedLyricPaths.value.add(playlistState.playlist.value[playlistState.currentIndex.value].path)
+    // 只回写到发起请求的那首，避免写错当前索引的曲目
+    const current = playlistState.playlist.value[playlistState.currentIndex.value]
+    if (!result.lyricPath && result.content && current && current.path === targetPath) {
+      embeddedLyricPaths.value.add(current.path)
     }
-    if (result.lyricPath && !lyricPath && playlistState.playlist.value[playlistState.currentIndex.value]) {
-      playlistState.playlist.value[playlistState.currentIndex.value].lyricPath = result.lyricPath
+    if (result.lyricPath && !lyricPath && current && current.path === targetPath) {
+      current.lyricPath = result.lyricPath
     }
   } catch (e) {
-    lyricContent.value = ''
+    if (reqId !== lyricRequestId) return
     lyricLines.value = []
   }
 }
@@ -450,7 +555,6 @@ async function loadLyric(lyricPath: string, artist: string, title: string, music
 function loadTrack(index: number) {
   const track = playlistState.playlist.value[index]
   if (!track || !audioPlayer.streamUrl.value) return
-  const src = `${audioPlayer.streamUrl.value}?path=${encodeURIComponent(track.path)}`
 
   if (!track.isVideo) {
     audioPlayer.isAudioLoading.value = true
@@ -480,7 +584,6 @@ function loadTrack(index: number) {
 
   audioPlayer.currentTime.value = 0
   audioPlayer.duration.value = 0
-  lyricContent.value = ''
   lyricLines.value = []
 
   // Background and cover
@@ -490,16 +593,19 @@ function loadTrack(index: number) {
     backgroundUrl.value = ''
   }
 
+  const reqId = ++coverRequestId
+  coverUrl.value = ''
   if (track.coverPath) {
     coverUrl.value = `${whttpAddr.value}/file?path=${encodeURIComponent(track.coverPath)}`
   } else {
-    // 从网易云获取封面
-    App.GetCover(track.artist || '', track.title || '').then(coverPath => {
-      if (coverPath) {
-        coverUrl.value = `${whttpAddr.value}/file?path=${encodeURIComponent(coverPath)}`
-      } else {
-        coverUrl.value = ''
-      }
+    // 从网易云获取封面；用序号丢弃切歌前的过期响应
+    void App.GetCover(track.artist || '', track.title || '').then(coverPath => {
+      if (reqId !== coverRequestId) return
+      coverUrl.value = coverPath
+        ? `${whttpAddr.value}/file?path=${encodeURIComponent(coverPath)}`
+        : ''
+    }).catch(() => {
+      if (reqId === coverRequestId) coverUrl.value = ''
     })
   }
 
@@ -539,11 +645,11 @@ function preloadNextCover() {
   if (nextTrack.coverPath) return
 
   // 异步预加载封面，不等待结果
-  App.GetCover(nextTrack.artist || '', nextTrack.title || '').then(coverPath => {
+  void App.GetCover(nextTrack.artist || '', nextTrack.title || '').then(coverPath => {
     if (coverPath) {
       nextTrack.coverPath = coverPath
     }
-  })
+  }).catch(() => {})
 }
 
 // ============== Playback Controls ==============
@@ -726,6 +832,7 @@ function onVideoLoadedmetadata(durationVal: number) {
 
 function onVideoTimeupdate(time: number) {
   audioPlayer.currentTime.value = time
+  maybeSavePlayState()
 }
 
 function onVideoEnded() {
@@ -748,23 +855,12 @@ function onVideoPause() {
 }
 
 // ============== Click Outside ==============
-function handleClickOutside(e: MouseEvent) {
-  const target = e.target as Node
-  const volumeWrap = document.querySelector('.volume-wrap')
-  if (volumeWrap && !volumeWrap.contains(target)) {
-    showVolume.value = false
-  }
-  const menuBtn = (e.target as Element).closest('.menu-btn')
-  const menuPanel = document.querySelector('.menu-panel')
-  if (menuPanel && !menuPanel.contains(target) && !menuBtn) {
-    showMenu.value = false
-  }
-}
-
+// 只保留 capture 阶段的一次监听：原实现还有一份 click 冒泡监听，
+// 逻辑相同却每次点击各做 3 次 querySelector。
 function handleClickCapture(e: MouseEvent) {
   const target = e.target as Node
-  const menuPanel = document.querySelector('.menu-panel')
   const menuBtn = (e.target as Element).closest('.menu-btn')
+  const menuPanel = document.querySelector('.menu-panel')
   const volumeWrap = document.querySelector('.volume-wrap')
   if (menuPanel?.contains(target) || menuBtn || volumeWrap?.contains(target)) {
     return
@@ -835,6 +931,19 @@ function handleWheel(e: WheelEvent) {
 }
 
 // ============== Save/Restore Play State ==============
+// 播放中每 5 秒落一次盘。退出走 120ms 硬退出、不等 IndexedDB 写完，
+// 这个周期保存是播放位置不回退到上次 play/pause 的唯一保障。
+let lastPlayStateSave = 0
+function maybeSavePlayState() {
+  const now = Date.now()
+  if (now - lastPlayStateSave < 5000) return
+  lastPlayStateSave = now
+  void saveCurrentPlayState().catch(() => {})
+}
+
+// 恢复状态用模块内变量传递，不再挂 window 全局回调。
+let pendingRestore: (() => void) | null = null
+
 async function saveCurrentPlayState() {
   if (musicDir.value && playlistState.playlist.value.length > 0) {
     await setPlayState({
@@ -853,7 +962,7 @@ async function restorePlayState() {
     const savedIndex = state.currentIndex
     const savedTime = state.currentTime
     const savedIsPlaying = state.isPlaying
-    ;(window as any).__restorePlayState = () => {
+    pendingRestore = () => {
       if (musicDir.value === savedMusicDir && playlistState.playlist.value.length > savedIndex) {
         playlistState.currentIndex.value = savedIndex
         loadTrack(savedIndex)
@@ -869,8 +978,9 @@ async function restorePlayState() {
 }
 
 function handleBeforeUnload() {
-  saveCurrentPlayState()
-  saveWindowState()
+  // 只做尽力而为的同步保存，不 await、不做定时器，避免阻塞页面卸载。
+  void saveCurrentPlayState().catch(() => {})
+  theme.flushSettings()
 }
 
 // ============== Load Playlist ==============
@@ -881,7 +991,6 @@ async function loadPlaylist() {
   audioPlayer.isPlaying.value = false
   audioPlayer.currentTime.value = 0
   audioPlayer.duration.value = 0
-  lyricContent.value = ''
   lyricLines.value = []
 
   const dir = await getMusicDir()
@@ -902,9 +1011,9 @@ async function loadPlaylist() {
   musicDir.value = dir
   showSetupPrompt.value = false
 
-  // 使用固定 URL
-  const url = 'http://localhost:19891/file'
-  audioPlayer.setStreamUrl(url)
+  // 用 whttp 实际绑定地址（127.0.0.1），不要硬编码 localhost：
+  // Windows 上 localhost 可能优先解析到 ::1，而服务只监听 IPv4。
+  audioPlayer.setStreamUrl(whttpAddr.value ? `${whttpAddr.value}/file` : '')
 
   const result = await App.GetMediaFiles(dir)
 
@@ -923,9 +1032,9 @@ async function loadPlaylist() {
     playlistState.currentIndex.value = 0
     await nextTick()
     loadTrack(0)
-    if ((window as any).__restorePlayState) {
-      ;(window as any).__restorePlayState()
-      delete (window as any).__restorePlayState
+    if (pendingRestore) {
+      pendingRestore()
+      pendingRestore = null
     }
   } else {
     showSetupPrompt.value = true
@@ -946,7 +1055,6 @@ async function selectMusicFolder() {
     audioPlayer.isPlaying.value = false
     audioPlayer.currentTime.value = 0
     audioPlayer.duration.value = 0
-    lyricContent.value = ''
     lyricLines.value = []
     playlistState.clearPlaylist()
 
@@ -955,8 +1063,7 @@ async function selectMusicFolder() {
     musicDir.value = path
     showSetupPrompt.value = false
 
-    // 使用固定 URL
-    audioPlayer.setStreamUrl('http://localhost:19891/file')
+    audioPlayer.setStreamUrl(whttpAddr.value ? `${whttpAddr.value}/file` : '')
 
     const result = await App.GetMediaFiles(path)
 
@@ -1021,7 +1128,7 @@ async function clearCache() {
     const store = tx.objectStore('settings')
     const request = store.clear()
     request.onerror = () => reject(request.error)
-    request.onsuccess = async () => {
+    request.onsuccess = () => {
       theme.resetTheme()
       musicDir.value = ''
       playlistState.clearPlaylist()
@@ -1031,14 +1138,13 @@ async function clearCache() {
       audioPlayer.isPlaying.value = false
       isVideoMode.value = false
       alwaysOnTop.value = false
-      Window.SetAlwaysOnTop(false)
-      setAlwaysOnTopState(false)
+      void Window.SetAlwaysOnTop(false).catch(() => {})
+      void setAlwaysOnTopState(false).catch(() => {})
       audioPlayer.setVolume(100)
       playlistState.playMode.value = 'sequence'
       coverUrl.value = ''
-      // 清理缩略图缓存
-      await App.ClearThumbnails()
-      resolve()
+      // 原实现是 async 回调里 await：一旦抛错，外层 Promise 永远不 settle。
+      void App.ClearThumbnails().catch(() => {}).finally(resolve)
     }
   })
 }
@@ -1072,10 +1178,8 @@ watch(isMinimized, (newVal, oldVal) => {
   }
 })
 
-// ============== Watch audio current time for lyric ==============
-watch(() => audioPlayer.currentTime.value, () => {
-  // Lyric update is handled by computed currentLyricIndex
-})
+// 歌词高亮由 currentLyricIndex / lyricDisplayLines 这两个 computed 驱动，
+// 不需要额外的空 watch（原实现每次 timeupdate 都触发一次空回调）。
 
 // ============== onMounted ==============
 onMounted(async () => {
@@ -1106,12 +1210,11 @@ onMounted(async () => {
   await restorePlayState()
   App.LogMessage(`[前端]   - 播放状态恢复 耗时: ${Date.now() - stepStart}ms`)
   stepStart = Date.now()
-  loadPlaylist()
+  void loadPlaylist().catch((e) => console.error('loadPlaylist failed:', e))
   startMinimizePolling()
   startWindowStatePolling()
   await restoreWindowState()
   window.addEventListener('keydown', handleKeydown)
-  window.addEventListener('click', handleClickOutside)
   window.addEventListener('focus', handleWindowFocus)
   window.addEventListener('beforeunload', handleBeforeUnload)
   window.addEventListener('wheel', handleWheel)
@@ -1121,17 +1224,7 @@ onMounted(async () => {
 
 // ============== onUnmounted ==============
 onUnmounted(() => {
-  visualizer.cleanup()
-  audioPlayer.cleanup()
-  getCloseDB()()
-  window.removeEventListener('keydown', handleKeydown)
-  window.removeEventListener('click', handleClickOutside)
-  window.removeEventListener('focus', handleWindowFocus)
-  window.removeEventListener('beforeunload', handleBeforeUnload)
-  window.removeEventListener('wheel', handleWheel)
-  saveCurrentPlayState()
-  stopMinimizePolling()
-  stopWindowStatePolling()
+  prepareForQuit()
 })
 </script>
 
@@ -1304,8 +1397,8 @@ onUnmounted(() => {
 
         <div class="progress-section">
           <div class="progress-bar" @click="seekProgress">
-            <div class="progress-fill" :style="{ width: (audioPlayer.currentTime.value / audioPlayer.duration.value * 100) + '%' }"></div>
-            <div class="progress-thumb" :style="{ left: (audioPlayer.currentTime.value / audioPlayer.duration.value * 100) + '%' }"></div>
+            <div class="progress-fill" :style="{ width: progressPercent + '%' }"></div>
+            <div class="progress-thumb" :style="{ left: progressPercent + '%' }"></div>
             <div
               v-for="i in Math.floor((audioPlayer.duration.value || 0) / 600)"
               :key="i"
@@ -1347,8 +1440,8 @@ onUnmounted(() => {
       <template v-else>
         <div class="progress-section small-screen-progress">
           <div class="progress-bar" @click="seekProgress">
-            <div class="progress-fill" :style="{ width: (audioPlayer.currentTime.value / audioPlayer.duration.value * 100) + '%' }"></div>
-            <div class="progress-thumb" :style="{ left: (audioPlayer.currentTime.value / audioPlayer.duration.value * 100) + '%' }"></div>
+            <div class="progress-fill" :style="{ width: progressPercent + '%' }"></div>
+            <div class="progress-thumb" :style="{ left: progressPercent + '%' }"></div>
             <div
               v-for="i in Math.floor((audioPlayer.duration.value || 0) / 600)"
               :key="i"

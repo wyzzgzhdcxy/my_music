@@ -16,28 +16,63 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
 	"github.com/dhowden/tag"
-	"my_music/internal/wcj-go-common/whttp"
 	"github.com/wailsapp/wails/v3/pkg/application"
+	"my_music/internal/wcj-go-common/whttp"
 )
 
 // App struct
 type App struct {
-	ctx       context.Context
-	httpClient *http.Client
-	whttpAddr string
-	startTime time.Time
+	ctx         context.Context
+	httpClient  *http.Client // 封面等通用下载，10s 超时
+	lyricClient *http.Client // 歌词下载，4s 超时，避免 4 次串行尝试拖到 40s
+	whttpAddr   string       // host:port，不含协议与令牌
+	whttpToken  string       // 本地文件服务的路径令牌
+	startTime   time.Time
+
+	// lyricDB 会由退出 goroutine 置空，而 binding 调用在独立 goroutine 中读它，
+	// 必须加锁，否则是数据竞争（go race 可复现）。
+	lyricDBMu sync.RWMutex
 	lyricDB   *sql.DB
+
+	quitOnce     sync.Once // 前端关闭按钮只允许触发一次退出
+	shutdownOnce sync.Once // 资源清理只允许执行一次
+	fastExitOnce sync.Once // /quit 与 ServiceShutdown 两条退出路径共享的幂等锁
+}
+
+func (a *App) getLyricDB() *sql.DB {
+	a.lyricDBMu.RLock()
+	db := a.lyricDB
+	a.lyricDBMu.RUnlock()
+	return db
+}
+
+func (a *App) setLyricDB(db *sql.DB) {
+	a.lyricDBMu.Lock()
+	a.lyricDB = db
+	a.lyricDBMu.Unlock()
 }
 
 // NewApp creates a new App application struct
 func NewApp() *App {
+	// 复用 Transport 的连接池，避免每个请求新建 TCP/TLS 连接；
+	// 同时限制空闲连接数，退出时不会有大量连接残留。
+	transport := &http.Transport{
+		Proxy:                 http.ProxyFromEnvironment,
+		MaxIdleConns:          20,
+		MaxIdleConnsPerHost:   4,
+		IdleConnTimeout:       30 * time.Second,
+		TLSHandshakeTimeout:   5 * time.Second,
+		ResponseHeaderTimeout: 8 * time.Second,
+	}
 	return &App{
-		httpClient: &http.Client{Timeout: 10 * time.Second},
-		startTime:  time.Now(),
+		httpClient:  &http.Client{Timeout: 10 * time.Second, Transport: transport},
+		lyricClient: &http.Client{Timeout: 4 * time.Second, Transport: transport},
+		startTime:   time.Now(),
 	}
 }
 
@@ -50,24 +85,33 @@ func (a *App) ServiceStartup(ctx context.Context, _ application.ServiceOptions) 
 
 	// 初始化歌词数据库：库文件放统一数据目录（D:\myData\lyrics.db），
 	// 缓存/歌词/封面等其余数据仍在 getDataDir()。
-	var err error
-	a.lyricDB, err = openLyricDB(lyricDBDir())
+	db, err := openLyricDB(lyricDBDir())
 	if err != nil {
 		log.Printf("[启动] 歌词数据库初始化失败: %v", err)
 	} else {
+		a.setLyricDB(db)
 		log.Printf("[启动] 歌词数据库初始化完成")
 	}
 
-	// 启动 whttp 文件服务器（用于封面图片、音频等）
+	// 启动 whttp 文件服务器（用于封面图片、音频等）。
+	// 用 ":0" 让系统分配空闲端口，彻底避免固定 19891 被第三方占用导致
+	// 单例误判 / 服务起不来；每次启动生成随机令牌随地址一起下发给前端。
 	log.Printf("[whttp] 正在启动...")
-	whttpAddr, err := whttp.Start(":19891")
+	addr, token, err := whttp.Start(":0")
 	if err != nil {
 		log.Printf("[whttp] 启动失败: %v", err)
 	} else {
-		a.whttpAddr = whttpAddr
-		log.Printf("[whttp] 已启动 %s", whttpAddr)
+		a.whttpAddr = addr
+		a.whttpToken = token
+		log.Printf("[whttp] 已启动 %s", addr)
+		// 只允许读取应用数据目录；音乐目录在 GetMediaFiles 扫描时追加。
+		whttp.SetAllowedRoots(getDataDir())
+		// 把地址与令牌写入锁文件，供第二实例做单例激活。
+		writeInstanceInfo(addr, token)
 		// 注册单例激活回调
-		whttp.OnActivate = a.activateWindow
+		whttp.SetOnActivate(a.activateWindow)
+		// 关闭按钮走 /quit（普通 HTTP 请求），不经过 Wails binding 的同步 IPC。
+		whttp.SetOnQuit(a.Quit)
 	}
 
 	// 打印背景图片路径用于调试
@@ -75,8 +119,112 @@ func (a *App) ServiceStartup(ctx context.Context, _ application.ServiceOptions) 
 	return nil
 }
 
+// ServiceShutdown 由 Wails 在退出流程（主线程）中调用。
+// 必须保持非阻塞：主线程此刻还要销毁 WebView2 窗口。
+// 在这里也启用硬兜底，覆盖系统标题栏关闭 / Alt+F4 / 任务栏关闭等
+// 不经过 /quit 端点的路径。
+func (a *App) ServiceShutdown() error {
+	// 系统标题栏 ✕ / Alt+F4 / 任务栏关闭会走这里。Wails 接下来要执行
+	// destroy -> chromium.ShuttingDown -> main() 返回，既慢又可能触发
+	// "exitsyscall: syscall frame is no longer valid" 崩溃。直接截断它。
+	log.Printf("[退出] ServiceShutdown 开始清理资源")
+	a.fastExit("系统关闭请求")
+	return nil
+}
+
+// releaseResources 释放 HTTP 服务、后台任务和数据库，幂等且可在任意 goroutine 调用。
+func (a *App) releaseResources() {
+	a.shutdownOnce.Do(func() {
+		exiting.Store(true)
+		// 1. 先断掉 WebView2 正在使用的音频/封面长连接并释放端口，
+		//    否则销毁窗口时 WebView2 会等待挂起请求结束，导致「卡死」。
+		whttp.Shutdown()
+		// 2. 停掉缩略图后台任务和可能残留的 ffmpeg 子进程。
+		stopThumbnailWorker()
+		// 3. 关闭歌词库（先取走引用再在锁外 Close，避免长时间持锁）。
+		a.lyricDBMu.Lock()
+		db := a.lyricDB
+		a.lyricDB = nil
+		a.lyricDBMu.Unlock()
+		if db != nil {
+			if err := db.Close(); err != nil {
+				log.Printf("[退出] 关闭歌词库失败: %v", err)
+			}
+		}
+		// 4. 关闭 HTTP 客户端空闲连接。
+		if t, ok := a.httpClient.Transport.(*http.Transport); ok {
+			t.CloseIdleConnections()
+		}
+		log.Printf("[退出] 资源清理完成")
+	})
+}
+
+// hideMainWindow 让窗口立刻从屏幕消失。
+//
+// 只有进程退出时窗口才会消失的话，中间任何清理/销毁耗时用户都能看见；
+// 先 SW_HIDE 再在后台收尾，点击到窗口消失基本只有一次 HTTP 往返（几毫秒）。
+// Hide 经 InvokeSync 派发到 Wails 主线程，主线程此刻空闲在消息循环里，很快；
+// 即便它偶尔被拖住，fastExit 的 120ms 硬兜底也会直接结束进程。
+func hideMainWindow() {
+	app := application.Get()
+	if app == nil {
+		return
+	}
+	if win, ok := app.Window.Get("main"); ok && win != nil {
+		win.Hide()
+	}
+}
+
+// fastExit 是所有关闭路径的统一出口，目标：点击即消失、无感收尾。
+//
+// 为什么不走 application.Get().Quit()：
+//   - 它经 InvokeSync(a.impl.destroy) 把 destroy 投递到主线程，主线程再执行
+//     cleanup() -> chromium.ShuttingDown()，共用 UDF 时容易与浏览器进程互等；
+//   - 更致命的是 destroy 会让消息循环结束、Run() 返回、main() 返回。Wails 的
+//     Windows 主线程被 runtime.LockOSThread 锁定且 WndProc 是 cgo callback，
+//     Go runtime 在 main 返回后调用 runtime.exit 时会抛
+//     "fatal error: exitsyscall: syscall frame is no longer valid"，
+//     打印全部 goroutine 栈期间窗口僵住，正是「点关闭卡死 / 未响应」的表现。
+//
+// 由普通 goroutine 调用 os.Exit 不触碰主线程损坏的 syscall 帧；窗口与
+// WebView2 资源由 Windows 回收，端口、句柄、连接随进程结束一并释放。
+func (a *App) fastExit(reason string) {
+	a.fastExitOnce.Do(func() {
+		log.Printf("[退出] %s", reason)
+		exiting.Store(true)
+
+		// 1. 视觉上的「立即关闭」：先隐藏窗口，不等任何销毁链。
+		go hideMainWindow()
+
+		// 2. 硬兜底：无论清理是否卡住，120ms 内进程一定结束
+		//    （远小于 Windows 判定窗口「未响应」的 5s 阈值）。
+		time.AfterFunc(120*time.Millisecond, func() {
+			log.Printf("[退出] 清理超时，直接结束进程")
+			os.Exit(0)
+		})
+
+		// 3. 后台快速清理后立刻结束；不等 IndexedDB 写入完成，
+		//    播放状态本来在播放过程中每 5 秒就会自动保存一次。
+		go func() {
+			a.releaseResources()
+			log.Printf("[退出] 清理完成，直接结束进程")
+			os.Exit(0)
+		}()
+	})
+}
+
+// Quit 由 /quit 端点（或前端异常兜底）调用，立即返回、不阻塞调用方。
+func (a *App) Quit() {
+	a.quitOnce.Do(func() {
+		a.fastExit("收到退出请求")
+	})
+}
+
 // activateWindow 激活并置顶窗口
 func (a *App) activateWindow() {
+	if exiting.Load() {
+		return
+	}
 	app := application.Get()
 	if app == nil {
 		log.Printf("[单例] 应用实例为空，无法激活窗口")
@@ -95,6 +243,10 @@ func (a *App) activateWindow() {
 
 	// 延迟取消置顶，确保用户能看到窗口
 	time.AfterFunc(800*time.Millisecond, func() {
+		// 退出过程中窗口可能已销毁，此时再调用窗口 API 会卡住主线程。
+		if exiting.Load() {
+			return
+		}
 		win.SetAlwaysOnTop(false)
 		log.Printf("[单例] 取消置顶")
 	})
@@ -106,17 +258,14 @@ func (a *App) LogMessage(msg string) {
 	log.Printf("[前端] %s (启动后 %s)", msg, elapsed)
 }
 
-// GetStartTime returns the program start time for calculating elapsed time
-func (a *App) GetStartTime() int64 {
-	return a.startTime.UnixMilli()
-}
-
-// GetWhttpAddr returns the whttp server address for frontend to fetch files
+// GetWhttpAddr 返回带路径令牌的文件服务基址。
+// 前端所有 /file、/quit 等 URL 都由它拼接，令牌自动随路径带上，
+// 无需为每处请求单独传参；whttp 侧 dispatch 会统一校验。
 func (a *App) GetWhttpAddr() string {
-	if a.whttpAddr == "" {
+	if a.whttpAddr == "" || a.whttpToken == "" {
 		return ""
 	}
-	return "http://" + a.whttpAddr
+	return "http://" + a.whttpAddr + "/" + a.whttpToken
 }
 
 // SelectMusicFolder opens a native folder picker dialog
@@ -158,25 +307,56 @@ type MediaFilesResult struct {
 	IsVideoMode bool        `json:"isVideoMode"`
 }
 
+// 包级复用，避免每次调用都分配 map / 多次遍历字符串。
+var losslessExts = map[string]bool{".flac": true, ".ape": true, ".wav": true}
+var audioExts = map[string]bool{
+	".mp3": true, ".wav": true, ".flac": true,
+	".m4a": true, ".ogg": true, ".aac": true,
+	".wma": true, ".ape": true,
+}
+var videoExts = map[string]bool{
+	".mp4": true, ".mkv": true, ".avi": true,
+	".mov": true, ".wmv": true, ".webm": true,
+}
+var localImageExts = map[string]bool{
+	".jpg": true, ".jpeg": true, ".png": true, ".gif": true, ".webp": true, ".bmp": true,
+}
+
+// 文件名里常见的两种转义写法：_u0026（下划线）与 \u0026（反斜杠，JSON 风格）。
+var normalizeReplacer = strings.NewReplacer(
+	" ", "", "　", "",
+	"_u0026", "&", "_u003D", "=", "_u003C", "<", "_u003E", ">",
+	"_u0027", "'", `_u0022`, `"`,
+	`\u0026`, "&", `\u003D`, "=", `\u003C`, "<", `\u003E`, ">",
+	`\u0027`, "'", `\u0022`, `"`,
+)
+
 // normalize removes spaces and special chars for fuzzy matching
 func normalize(s string) string {
-	s = strings.ReplaceAll(s, " ", "")
-	s = strings.ReplaceAll(s, "　", "") // fullwidth space
-	// Handle URL-encoded HTML entities commonly found in filenames
-	s = strings.ReplaceAll(s, "_u0026", "&")
-	s = strings.ReplaceAll(s, "_u003D", "=")
-	s = strings.ReplaceAll(s, "_u003C", "<")
-	s = strings.ReplaceAll(s, "_u003E", ">")
-	s = strings.ReplaceAll(s, "_u0027", "'")
-	s = strings.ReplaceAll(s, "_u0022", `"`)
-	return s
+	return normalizeReplacer.Replace(s)
+}
+
+// sanitizeFileName 去掉 Windows 文件名非法字符。
+// 封面/歌词文件名部分来自 tag 元数据或网络搜索结果，可能含 \ / : 等字符，
+// 直接拼进路径会报 "The system cannot find the path specified"。
+func sanitizeFileName(s string) string {
+	cleaned := strings.Map(func(r rune) rune {
+		switch r {
+		case '\\', '/', ':', '*', '?', '"', '<', '>', '|':
+			return -1
+		}
+		if r < 32 {
+			return -1
+		}
+		return r
+	}, s)
+	return strings.TrimSpace(cleaned)
 }
 
 // inferQuality infers audio quality from file extension and size
 // 优先按格式判断，无损格式直接返回，其他根据大小估算（存在误差）
 func inferQuality(ext string, size int64) string {
 	// 无损格式直接判定（扩展名可靠）
-	losslessExts := map[string]bool{".flac": true, ".ape": true, ".wav": true}
 	if losslessExts[ext] {
 		return "无损"
 	}
@@ -193,15 +373,16 @@ func inferQuality(ext string, size int64) string {
 	return "超清" // 可能是320kbps+或较长的高码率文件
 }
 
+// 分隔符按长度降序，避免 " - " 被 "-" 提前切开。
+var nameSeparators = [...]string{" - ", " — ", " – ", " -", "- ", "—", "–", "-"}
+
 // parseMusicName extracts artist and title from music file name
 // Common format: "Artist - Title" or "Title - Artist"
 func parseMusicName(fileName string) (artist string, title string) {
 	// Remove extension
 	name := strings.TrimSuffix(fileName, filepath.Ext(fileName))
 
-	// Try longer separators first to avoid partial matches
-	separators := []string{" - ", " — ", " – ", " -", "- ", "—", "–", "-"}
-	for _, sep := range separators {
+	for _, sep := range nameSeparators {
 		parts := strings.SplitN(name, sep, 2)
 		if len(parts) >= 2 {
 			artist = strings.TrimSpace(parts[0])
@@ -213,18 +394,6 @@ func parseMusicName(fileName string) (artist string, title string) {
 	}
 
 	return "", ""
-}
-
-// CheckMusicDir checks if the music directory exists
-func (a *App) CheckMusicDir(musicDir string) bool {
-	if musicDir == "" {
-		return false
-	}
-	info, err := os.Stat(musicDir)
-	if err != nil {
-		return false
-	}
-	return info.IsDir()
 }
 
 // buildLyricMap pre-scans lyricDir and returns a map of normalized music name -> lyric path
@@ -244,54 +413,67 @@ func buildLyricMap(lyricDir string) map[string]string {
 	return lyricMap
 }
 
-// buildCoverMap pre-scans coverDir and returns maps for background and cover images
+// buildCoverMap pre-scans coverDir and returns maps for background and cover images.
+// 与 GetCover 共用 getCoverIndex 这一份带 TTL 的索引，避免两套扫描逻辑各自维护。
 func buildCoverMap(coverDir string) (backgroundMap map[string]string, coverMap map[string]string) {
 	backgroundMap = make(map[string]string)
 	coverMap = make(map[string]string)
 	// Create cover directory if not exists
-	if err := os.MkdirAll(coverDir, 0755); err != nil {
+	if err := os.MkdirAll(coverDir, 0o755); err != nil {
 		return
 	}
-	entries, err := os.ReadDir(coverDir)
-	if err != nil {
-		return
-	}
-	imageExts := map[string]bool{".jpg": true, ".jpeg": true, ".png": true, ".gif": true, ".webp": true, ".bmp": true}
-	for _, entry := range entries {
-		if entry.IsDir() {
-			continue
-		}
-		ext := strings.ToLower(filepath.Ext(entry.Name()))
-		if !imageExts[ext] {
-			continue
-		}
-		base := normalize(strings.TrimSuffix(entry.Name(), ext))
+	for base, p := range getCoverIndex(coverDir) {
 		if base == "background" {
-			backgroundMap["_background_"] = filepath.Join(coverDir, entry.Name())
-		} else {
-			if _, ok := coverMap[base]; !ok {
-				coverMap[base] = filepath.Join(coverDir, entry.Name())
-			}
+			backgroundMap["_background_"] = p
+			continue
 		}
+		coverMap[base] = p
 	}
 	return
 }
 
-// GetMusicFiles returns music files from the specified music directory
-func (a *App) GetMusicFiles(musicDir string) []MusicFile {
-	result := a.GetMediaFiles(musicDir)
-	return result.Files
+// 元数据缓存：key 含 path/size/mtime，文件没变就不必重新打开并解析 tag。
+// 每次全量扫描后整体替换，缓存大小始终等于当前目录文件数，不会无限增长。
+type metaCacheKey struct {
+	path    string
+	size    int64
+	modTime int64
+}
+
+type mediaMeta struct {
+	artist string
+	title  string
+}
+
+var (
+	scanMu      sync.Mutex // 避免并发扫描重复读盘，也保护缓存整体替换
+	metaCacheMu sync.RWMutex
+	metaCache   = make(map[metaCacheKey]mediaMeta)
+)
+
+func cachedMeta(key metaCacheKey) (mediaMeta, bool) {
+	metaCacheMu.RLock()
+	m, ok := metaCache[key]
+	metaCacheMu.RUnlock()
+	return m, ok
 }
 
 // GetMediaFiles returns all media files and determines the playback mode
 // If video files > audio files -> Video Mode, otherwise -> Music Mode
 func (a *App) GetMediaFiles(musicDir string) MediaFilesResult {
-	var files []MusicFile
+	// 返回 [] 而不是 nil，JSON 里是 [] 而不是 null。
+	files := make([]MusicFile, 0)
 	var audioCount, videoCount int
 
 	if musicDir == "" {
 		return MediaFilesResult{Files: files, IsVideoMode: false}
 	}
+
+	scanMu.Lock()
+	defer scanMu.Unlock()
+
+	// 音乐目录由用户自选，扫描时追加进文件服务白名单；数据目录始终允许。
+	whttp.SetAllowedRoots(getDataDir(), musicDir)
 
 	// Pre-scan directories once
 	lyricDir := filepath.Join(getDataDir(), "lyrics")
@@ -299,21 +481,13 @@ func (a *App) GetMediaFiles(musicDir string) MediaFilesResult {
 	coverDir := filepath.Join(getDataDir(), "cover")
 	backgroundMap, coverMap := buildCoverMap(coverDir)
 
-	audioExts := map[string]bool{
-		".mp3": true, ".wav": true, ".flac": true,
-		".m4a": true, ".ogg": true, ".aac": true,
-		".wma": true, ".ape": true,
-	}
-
-	videoExts := map[string]bool{
-		".mp4": true, ".mkv": true, ".avi": true,
-		".mov": true, ".wmv": true, ".webm": true,
-	}
-
 	entries, err := os.ReadDir(musicDir)
 	if err != nil {
 		return MediaFilesResult{Files: files, IsVideoMode: false}
 	}
+
+	files = make([]MusicFile, 0, len(entries))
+	freshMeta := make(map[metaCacheKey]mediaMeta, len(entries))
 
 	for _, entry := range entries {
 		if entry.IsDir() {
@@ -346,19 +520,30 @@ func (a *App) GetMediaFiles(musicDir string) MediaFilesResult {
 			lyricPath = lyricMap[fileBase]
 		}
 
-		// Read metadata from audio/video file
+		// Read metadata from audio/video file；命中缓存则跳过磁盘 I/O。
+		metaKey := metaCacheKey{path: filePath, size: size, modTime: info.ModTime().UnixNano()}
+		cached, hit := cachedMeta(metaKey)
 		var artist, title string
-		if f, err := os.Open(filePath); err == nil {
-			meta, err := tag.ReadFrom(f)
-			f.Close()
-			if err == nil {
-				artist = strings.TrimSpace(meta.Artist())
-				title = strings.TrimSpace(meta.Title())
+		if hit {
+			artist, title = cached.artist, cached.title
+			// 命中也必须写回 freshMeta：扫描结束会整体替换 metaCache，
+			// 漏掉这一行会让缓存交替失效（每次扫描都重新读全部文件的 tag）。
+			freshMeta[metaKey] = cached
+		} else {
+			if f, err := os.Open(filePath); err == nil {
+				meta, err := tag.ReadFrom(f)
+				f.Close()
+				if err == nil {
+					artist = strings.TrimSpace(meta.Artist())
+					title = strings.TrimSpace(meta.Title())
+				}
 			}
+			freshMeta[metaKey] = mediaMeta{artist: artist, title: title}
 		}
-		// Fallback to parsed filename if metadata is empty
+		// Fallback to parsed filename if metadata is empty。
+		// 用原始文件名（含空格）解析，normalize 后的名字会把 " - " 压成 "-"。
 		if artist == "" || title == "" {
-			aArtist, aTitle := parseMusicName(fileBase)
+			aArtist, aTitle := parseMusicName(strings.TrimSuffix(fileName, filepath.Ext(fileName)))
 			if artist == "" {
 				artist = aArtist
 			}
@@ -402,6 +587,10 @@ func (a *App) GetMediaFiles(musicDir string) MediaFilesResult {
 		})
 	}
 
+	metaCacheMu.Lock()
+	metaCache = freshMeta
+	metaCacheMu.Unlock()
+
 	// Determine mode: Video Mode if video count > audio count
 	isVideoMode := videoCount > audioCount
 
@@ -414,23 +603,24 @@ type LyricResult struct {
 	LyricPath string `json:"lyricPath"`
 }
 
-// GetLyric reads and returns the content of a lyric file, downloads from LRCIB if not found
-func (a *App) GetLyric(lyricPath string, artist string, title string, musicPath string, musicDir string, duration float64) LyricResult {
+// GetLyric 读取歌词：本地 .lrc > 歌词库缓存 > 音频内嵌 > 在线下载。
+// 本地文件优先，用户手工修改 .lrc 才能立即生效。
+func (a *App) GetLyric(lyricPath string, artist string, title string, musicPath string, duration float64) LyricResult {
 	log.Printf("[GetLyric] lyricPath=%s, artist=%s, title=%s, musicPath=%s, duration=%.0f", lyricPath, artist, title, musicPath, duration)
-
-	// 优先从数据库查找
-	if a.lyricDB != nil && musicPath != "" {
-		musicName := strings.TrimSuffix(filepath.Base(musicPath), filepath.Ext(musicPath))
-		if content := getLyricFromDB(a.lyricDB, musicName+".lrc"); content != "" {
-			return LyricResult{Content: content, LyricPath: lyricPath}
-		}
-	}
 
 	// If lyric file exists, read and return (local LRC file)
 	if lyricPath != "" {
 		data, err := os.ReadFile(lyricPath)
 		if err == nil {
 			return LyricResult{Content: string(data), LyricPath: lyricPath}
+		}
+	}
+
+	// 歌词库作为缓存兜底：新 key 用完整路径，兼容旧版的纯文件名 key。
+	if db := a.getLyricDB(); db != nil && musicPath != "" {
+		musicName := strings.TrimSuffix(filepath.Base(musicPath), filepath.Ext(musicPath))
+		if content := getLyricFromDB(db, lyricDBKey(musicPath), musicName+".lrc"); content != "" {
+			return LyricResult{Content: content}
 		}
 	}
 
@@ -461,32 +651,40 @@ func (a *App) GetLyric(lyricPath string, artist string, title string, musicPath 
 		}
 	}
 
-	// Still no artist/title, skip download
-	if artist == "" || title == "" {
-		log.Printf("[GetLyric] 无法获取歌手/歌名，跳过下载")
+	// Still no artist/title (or no file to save against), skip download
+	if artist == "" || title == "" || musicPath == "" {
+		log.Printf("[GetLyric] 无法获取歌手/歌名/路径，跳过下载")
 		return LyricResult{}
 	}
 
 	log.Printf("[GetLyric] 下载歌词: artist=%s, title=%s", artist, title)
 
-	// Try to download (first attempt: artist - title)
-	downloadedPath := a.DownloadLyric(musicPath, artist, title, duration)
-	if downloadedPath == "" {
-		// Try swapping: title - artist (common in Chinese music)
-		log.Printf("[GetLyric] 第一次尝试失败，尝试交换: title=%s, artist=%s", title, artist)
-		downloadedPath = a.DownloadLyric(musicPath, title, artist, duration)
-	}
-
-	// 如果 LRCIB 失败，尝试网易云
-	if downloadedPath == "" {
-		log.Printf("[GetLyric] LRCIB 失败，尝试网易云: %s - %s", artist, title)
-		downloadedPath = a.DownloadLyricFromNetEase(musicPath, artist, title)
-		if downloadedPath == "" {
-			// 尝试交换
-			log.Printf("[GetLyric] 网易云第一次尝试失败，尝试交换: %s - %s", title, artist)
-			downloadedPath = a.DownloadLyricFromNetEase(musicPath, title, artist)
+	// 同一首歌的并发/重复下载合并为一次，失败结果短期负缓存。
+	// 单次 HTTP 超时 4s（lyricClient），再加 12s 总截止，最坏约 12s 而非 40s。
+	deadline := time.Now().Add(12 * time.Second)
+	try := func(fn func() string) string {
+		if time.Now().After(deadline) {
+			log.Printf("[GetLyric] 下载总时限已到，跳过后续尝试")
+			return ""
 		}
+		return fn()
 	}
+	downloadedPath := withNetDedup("lyric:"+musicPath, func() string {
+		p := try(func() string { return a.downloadLyric(musicPath, artist, title, duration) })
+		if p == "" {
+			log.Printf("[GetLyric] 第一次尝试失败，尝试交换: title=%s, artist=%s", title, artist)
+			p = try(func() string { return a.downloadLyric(musicPath, title, artist, duration) })
+		}
+		if p == "" {
+			log.Printf("[GetLyric] LRCIB 失败，尝试网易云: %s - %s", artist, title)
+			p = try(func() string { return a.downloadLyricFromNetEase(musicPath, artist, title) })
+			if p == "" {
+				log.Printf("[GetLyric] 网易云第一次尝试失败，尝试交换: %s - %s", title, artist)
+				p = try(func() string { return a.downloadLyricFromNetEase(musicPath, title, artist) })
+			}
+		}
+		return p
+	})
 
 	if downloadedPath == "" {
 		return LyricResult{}
@@ -513,15 +711,15 @@ type LrcLibResponse struct {
 
 // fetchLyricFromLRCIB downloads synced lyrics from LRCIB by artist and title
 func fetchLyricFromLRCIB(client *http.Client, artist, title string, duration float64) string {
-	url := fmt.Sprintf("https://lrclib.net/api/get?artist_name=%s&track_name=%s&duration=%.0f",
+	reqURL := fmt.Sprintf("https://lrclib.net/api/get?artist_name=%s&track_name=%s&duration=%.0f",
 		url.QueryEscape(artist),
 		url.QueryEscape(title),
 		duration)
 
 	log.Printf("[歌词下载] 正在查询 LRCIB: %s - %s", artist, title)
-	log.Printf("[歌词下载] URL: %s", url)
+	log.Printf("[歌词下载] URL: %s", reqURL)
 
-	resp, err := client.Get(url)
+	resp, err := client.Get(reqURL)
 	if err != nil {
 		log.Printf("[歌词下载] 请求失败: %v", err)
 		return ""
@@ -533,7 +731,7 @@ func fetchLyricFromLRCIB(client *http.Client, artist, title string, duration flo
 		return ""
 	}
 
-	body, err := io.ReadAll(resp.Body)
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
 	if err != nil {
 		log.Printf("[歌词下载] 读取响应失败: %v", err)
 		return ""
@@ -555,8 +753,8 @@ func fetchLyricFromLRCIB(client *http.Client, artist, title string, duration flo
 	return result.Lyrics
 }
 
-// DownloadLyric downloads lyric from LRCIB and saves to lyricsDir
-func (a *App) DownloadLyric(musicPath string, artist string, title string, duration float64) string {
+// downloadLyric downloads lyric from LRCIB and saves to lyricsDir
+func (a *App) downloadLyric(musicPath string, artist string, title string, duration float64) string {
 	log.Printf("[歌词下载] 开始下载歌词: %s - %s, 时长: %.0f秒", artist, title, duration)
 
 	lyricsDir := filepath.Join(getDataDir(), "lyrics")
@@ -566,7 +764,7 @@ func (a *App) DownloadLyric(musicPath string, artist string, title string, durat
 		return ""
 	}
 
-	lyricContent := fetchLyricFromLRCIB(a.httpClient, artist, title, duration)
+	lyricContent := fetchLyricFromLRCIB(a.lyricClient, artist, title, duration)
 	log.Printf("[歌词下载] 获取到的歌词长度: %d 字符", len(lyricContent))
 	if lyricContent == "" {
 		log.Printf("[歌词下载] 获取歌词内容为空: %s - %s", artist, title)
@@ -583,8 +781,8 @@ func (a *App) DownloadLyric(musicPath string, artist string, title string, durat
 		return ""
 	}
 
-	if a.lyricDB != nil {
-		saveLyricToDB(a.lyricDB, musicName+".lrc", lyricContent)
+	if db := a.getLyricDB(); db != nil {
+		saveLyricToDB(db, lyricDBKey(musicPath), lyricContent)
 	}
 
 	log.Printf("[歌词下载] 歌词已保存: %s", lyricPath)
@@ -621,7 +819,7 @@ func (a *App) fetchLyricFromNetEase(artist, title string) string {
 	searchURL := fmt.Sprintf("http://music.163.com/api/search/get?s=%s&type=1&limit=1",
 		url.QueryEscape(artist+" "+title))
 
-	resp, err := a.httpClient.Get(searchURL)
+	resp, err := a.lyricClient.Get(searchURL)
 	if err != nil {
 		log.Printf("[网易云歌词] 搜索请求失败: %v", err)
 		return ""
@@ -633,7 +831,7 @@ func (a *App) fetchLyricFromNetEase(artist, title string) string {
 		return ""
 	}
 
-	body, err := io.ReadAll(resp.Body)
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
 	if err != nil {
 		log.Printf("[网易云歌词] 读取搜索响应失败: %v", err)
 		return ""
@@ -655,7 +853,7 @@ func (a *App) fetchLyricFromNetEase(artist, title string) string {
 
 	// 获取歌词
 	lyricURL := fmt.Sprintf("http://music.163.com/api/song/lyric?id=%d&lv=1&kv=1&tv=-1", songID)
-	resp, err = a.httpClient.Get(lyricURL)
+	resp, err = a.lyricClient.Get(lyricURL)
 	if err != nil {
 		log.Printf("[网易云歌词] 获取歌词请求失败: %v", err)
 		return ""
@@ -667,7 +865,7 @@ func (a *App) fetchLyricFromNetEase(artist, title string) string {
 		return ""
 	}
 
-	body, err = io.ReadAll(resp.Body)
+	body, err = io.ReadAll(io.LimitReader(resp.Body, 2<<20))
 	if err != nil {
 		log.Printf("[网易云歌词] 读取歌词响应失败: %v", err)
 		return ""
@@ -688,8 +886,8 @@ func (a *App) fetchLyricFromNetEase(artist, title string) string {
 	return lyricResult.LRC.Lyric
 }
 
-// DownloadLyricFromNetEase 从网易云下载歌词
-func (a *App) DownloadLyricFromNetEase(musicPath, artist, title string) string {
+// downloadLyricFromNetEase 从网易云下载歌词
+func (a *App) downloadLyricFromNetEase(musicPath, artist, title string) string {
 	log.Printf("[网易云歌词] 开始下载歌词: %s - %s", artist, title)
 
 	lyricsDir := filepath.Join(getDataDir(), "lyrics")
@@ -713,8 +911,8 @@ func (a *App) DownloadLyricFromNetEase(musicPath, artist, title string) string {
 		return ""
 	}
 
-	if a.lyricDB != nil {
-		saveLyricToDB(a.lyricDB, musicName+".lrc", lyricContent)
+	if db := a.getLyricDB(); db != nil {
+		saveLyricToDB(db, lyricDBKey(musicPath), lyricContent)
 	}
 
 	log.Printf("[网易云歌词] 歌词已保存: %s", lyricPath)
@@ -731,54 +929,85 @@ func formatSize(bytes int64) string {
 	if bytes >= MB {
 		return fmt.Sprintf("%.1fMB", float64(bytes)/MB)
 	}
+	if bytes < KB {
+		return fmt.Sprintf("%dB", bytes)
+	}
 	return fmt.Sprintf("%dKB", bytes/KB)
 }
 
-// getThumbnailDir returns the thumbnail cache directory
+// getThumbnailDir returns the thumbnail cache directory.
+// 目录只创建一次：原实现每次 GetVideoThumbnailAsync 都 MkdirAll，扫描视频时是纯浪费。
+var (
+	thumbnailDirOnce  sync.Once
+	thumbnailDirValue string
+)
+
 func getThumbnailDir() string {
-	return filepath.Join(getDataDir(), "thumbnails")
+	thumbnailDirOnce.Do(func() {
+		thumbnailDirValue = filepath.Join(getDataDir(), "thumbnails")
+		if err := os.MkdirAll(thumbnailDirValue, 0755); err != nil {
+			log.Printf("[Thumbnail] 创建缩略图目录失败: %v", err)
+		}
+	})
+	return thumbnailDirValue
 }
 
-var thumbnailQueue = make([]thumbnailTask, 0)
-var thumbnailQueueMu sync.Mutex
-var thumbnailWorkerStarted = false
+var (
+	thumbnailQueue    chan thumbnailTask
+	thumbnailQuit     chan struct{}
+	thumbnailStartOne sync.Once
+	thumbnailStopOne  sync.Once
+	exiting           atomic.Bool
+)
 
 type thumbnailTask struct {
 	videoPath     string
 	thumbnailPath string
 }
 
-// startThumbnailWorker starts the background worker if not already started
+// startThumbnailWorker 启动唯一的后台 worker（channel 驱动，不再忙等轮询）。
 func startThumbnailWorker() {
-	thumbnailQueueMu.Lock()
-	if thumbnailWorkerStarted {
-		thumbnailQueueMu.Unlock()
-		return
+	thumbnailStartOne.Do(func() {
+		thumbnailQueue = make(chan thumbnailTask, 128)
+		thumbnailQuit = make(chan struct{})
+		go func() {
+			for {
+				select {
+				case <-thumbnailQuit:
+					log.Printf("[Thumbnail] 后台任务已停止")
+					return
+				case task := <-thumbnailQueue:
+					log.Printf("[Thumbnail] 后台生成封面: %s", task.videoPath)
+					if err := generateVideoThumbnail(task.videoPath, task.thumbnailPath); err != nil {
+						log.Printf("[Thumbnail] 后台生成封面失败: %v", err)
+					} else {
+						log.Printf("[Thumbnail] 后台封面已生成: %s", task.thumbnailPath)
+					}
+				}
+			}
+		}()
+	})
+}
+
+// stopThumbnailWorker 通知后台 worker 退出，非阻塞。
+func stopThumbnailWorker() {
+	if thumbnailQuit != nil {
+		thumbnailStopOne.Do(func() { close(thumbnailQuit) })
 	}
-	thumbnailWorkerStarted = true
-	thumbnailQueueMu.Unlock()
+}
 
-	go func() {
-		for {
-			thumbnailQueueMu.Lock()
-			if len(thumbnailQueue) == 0 {
-				thumbnailQueueMu.Unlock()
-				time.Sleep(100 * time.Millisecond)
-				continue
-			}
-			task := thumbnailQueue[0]
-			thumbnailQueue = thumbnailQueue[1:]
-			thumbnailQueueMu.Unlock()
-
-			log.Printf("[Thumbnail] 后台生成封面: %s", task.videoPath)
-			err := generateVideoThumbnail(task.videoPath, task.thumbnailPath)
-			if err != nil {
-				log.Printf("[Thumbnail] 后台生成封面失败: %v", err)
-			} else {
-				log.Printf("[Thumbnail] 后台封面已生成: %s", task.thumbnailPath)
-			}
-		}
-	}()
+// enqueueThumbnail 投递任务；队列满或已退出时直接丢弃，绝不阻塞调用方。
+func enqueueThumbnail(task thumbnailTask) bool {
+	startThumbnailWorker()
+	select {
+	case <-thumbnailQuit:
+		return false
+	case thumbnailQueue <- task:
+		return true
+	default:
+		log.Printf("[Thumbnail] 队列已满，跳过: %s", task.videoPath)
+		return false
+	}
 }
 
 // GetVideoThumbnailAsync checks cache and returns immediately, queues thumbnail for background generation
@@ -788,10 +1017,6 @@ func GetVideoThumbnailAsync(videoPath string) string {
 	}
 
 	thumbDir := getThumbnailDir()
-	if err := os.MkdirAll(thumbDir, 0755); err != nil {
-		log.Printf("[Thumbnail] 创建缩略图目录失败: %v", err)
-		return ""
-	}
 
 	videoBase := strings.TrimSuffix(filepath.Base(videoPath), filepath.Ext(videoPath))
 	// 去掉文件名末尾的 . (filepath.Ext 对 "xxx." 返回 ".")
@@ -804,11 +1029,8 @@ func GetVideoThumbnailAsync(videoPath string) string {
 		return thumbnailPath
 	}
 
-	// Start worker and queue the task
-	startThumbnailWorker()
-	thumbnailQueueMu.Lock()
-	thumbnailQueue = append(thumbnailQueue, thumbnailTask{videoPath: videoPath, thumbnailPath: thumbnailPath})
-	thumbnailQueueMu.Unlock()
+	// 投递后台任务（非阻塞，队列满或已退出时跳过）
+	enqueueThumbnail(thumbnailTask{videoPath: videoPath, thumbnailPath: thumbnailPath})
 
 	return ""
 }
@@ -821,10 +1043,6 @@ func GetVideoThumbnail(videoPath string) string {
 	}
 
 	thumbDir := getThumbnailDir()
-	if err := os.MkdirAll(thumbDir, 0755); err != nil {
-		log.Printf("[Thumbnail] 创建缩略图目录失败: %v", err)
-		return ""
-	}
 
 	videoBase := strings.TrimSuffix(filepath.Base(videoPath), filepath.Ext(videoPath))
 	// 去掉文件名末尾的 . (filepath.Ext 对 "xxx." 返回 ".")
@@ -849,18 +1067,12 @@ func GetVideoThumbnail(videoPath string) string {
 	return thumbnailPath
 }
 
-// generateVideoThumbnail uses ffmpeg to extract a frame from the video
+const thumbnailTimeout = 20 * time.Second
+
+// generateVideoThumbnail uses ffmpeg to extract the first frame of the video.
+// -ss before -i seeks before input (fast); -2 keeps dimensions divisible by 2.
 func generateVideoThumbnail(videoPath string, outputPath string) error {
-	// Try to extract a frame at 1 second (or at 5% of duration if video is short)
-	// -ss before -i is faster (seek before input)
-	// -vframes 1: extract single frame
-	// -q:v 2: quality (lower is better, 2-5 is good range)
-	// -y: overwrite output file
-	// -2 ensures dimensions divisible by 2 (required by some codecs)
-	// scale to 1920 width max, keeping aspect ratio
-	// 提取首帧
-	cmd := []string{
-		"ffmpeg",
+	args := []string{
 		"-y",
 		"-ss", "00:00:00",
 		"-i", videoPath,
@@ -869,59 +1081,51 @@ func generateVideoThumbnail(videoPath string, outputPath string) error {
 		"-vf", "scale='min(1920,iw)':-2",
 		outputPath,
 	}
-
-	// Try the command
-	err := runCommand(cmd)
-	if err == nil {
-		return nil
-	}
-
-	// If first attempt failed, try without timestamp (for very short videos)
-	log.Printf("[Thumbnail] 第一次尝试失败，尝试0秒位置: %v", err)
-	cmd[3] = "00:00:00" // change -ss position
-	err = runCommand(cmd)
-	return err
+	return runCommandWithTimeout(args, thumbnailTimeout)
 }
 
-// runCommand executes a shell command and returns the error
-func runCommand(cmd []string) error {
-	// Find ffmpeg path
-	ffmpegPath := cmd[0]
-	if ffmpegPath == "ffmpeg" {
-		if path, ok := os.LookupEnv("PATH"); ok {
-			for _, dir := range strings.Split(path, string(os.PathListSeparator)) {
-				p := filepath.Join(dir, "ffmpeg")
-				if _, err := os.Stat(p); err == nil {
-					ffmpegPath = p
-					break
-				}
-				p += ".exe"
-				if _, err := os.Stat(p); err == nil {
-					ffmpegPath = p
-					break
-				}
+// runCommandWithTimeout 执行 ffmpeg 并限制最长耗时，避免损坏的视频把后台 worker 永久卡住。
+// 不修改传入的切片，避免调用方复用参数时出现副作用。
+func runCommandWithTimeout(args []string, timeout time.Duration) error {
+	exe, err := exec.LookPath("ffmpeg")
+	if err != nil {
+		// Windows 下 PATHEXT 未覆盖时补一次显式查找
+		for _, dir := range filepath.SplitList(os.Getenv("PATH")) {
+			p := filepath.Join(dir, "ffmpeg.exe")
+			if _, statErr := os.Stat(p); statErr == nil {
+				exe = p
+				err = nil
+				break
 			}
 		}
-	}
-	cmd[0] = ffmpegPath
-
-	// Use exec.Command directly (not through shell) to avoid special char issues
-	execCmd := exec.Command(cmd[0], cmd[1:]...)
-	if runtime.GOOS == "windows" {
-		execCmd.SysProcAttr = &syscall.SysProcAttr{
-			HideWindow: true,
+		if err != nil {
+			return fmt.Errorf("未找到 ffmpeg，请确认已加入 PATH: %w", err)
 		}
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+
+	// 用 exec.Command 直接调用，不经过 shell，避免文件名中的特殊字符被解释。
+	execCmd := exec.CommandContext(ctx, exe, args...)
+	if runtime.GOOS == "windows" {
+		execCmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
 	}
 	output, err := execCmd.CombinedOutput()
 	if err != nil {
+		if ctx.Err() != nil {
+			log.Printf("[Thumbnail] ffmpeg 超时(%s): %v", timeout, args)
+			return ctx.Err()
+		}
 		log.Printf("[Thumbnail] ffmpeg 执行失败: %v, output: %s", err, string(output))
 		return err
 	}
 	return nil
 }
 
-// ClearThumbnails removes all cached thumbnail images
+// ClearThumbnails 清空缓存：缩略图、主题背景图与设置文件一并删除。
 func (a *App) ClearThumbnails() error {
+	clearThemeFiles()
 	thumbDir := getThumbnailDir()
 	entries, err := os.ReadDir(thumbDir)
 	if err != nil {
@@ -942,22 +1146,38 @@ func (a *App) ClearThumbnails() error {
 	return nil
 }
 
+var (
+	dataDirOnce  sync.Once
+	dataDirValue string
+)
+
 // getDataDir returns the application data directory (C:\Users\xxx\AppData\Local\my_music)
+// 结果缓存：原实现每次调用都做一次 MkdirAll，在扫描/播放路径上被高频调用，属于无谓的磁盘 I/O。
 func getDataDir() string {
-	dir := os.Getenv("LOCALAPPDATA")
-	if dir == "" {
-		dir, _ = os.UserConfigDir()
-	}
-	dir = filepath.Join(dir, "my_music")
-	os.MkdirAll(dir, 0755)
-	return dir
+	dataDirOnce.Do(func() {
+		dir := os.Getenv("LOCALAPPDATA")
+		if dir == "" {
+			dir, _ = os.UserConfigDir()
+		}
+		dataDirValue = filepath.Join(dir, "my_music")
+		if err := os.MkdirAll(dataDirValue, 0755); err != nil {
+			log.Printf("[数据目录] 创建失败: %v", err)
+		}
+	})
+	return dataDirValue
 }
 
 // OpenCacheFolder opens the data folder in Windows Explorer
 func (a *App) OpenCacheFolder() {
 	dir := getDataDir()
 	cmd := exec.Command("explorer", dir)
-	cmd.Run()
+	// Start 而非 Run：explorer 偶尔不会立即返回，避免阻塞 binding 调用线程。
+	if err := cmd.Start(); err != nil {
+		log.Printf("[OpenCacheFolder] 打开目录失败: %v", err)
+		return
+	}
+	// 仍要 Wait 回收子进程，避免留下僵尸进程（在独立 goroutine 里不阻塞调用方）。
+	go func() { _ = cmd.Wait() }()
 }
 
 // getThemeDir returns the theme directory path (AppData\Local\my_music\theme)
@@ -1008,21 +1228,6 @@ func (a *App) SaveBgImage(base64Data string) (bool, error) {
 // GetThemeBgPath returns the full path of theme background image
 func (a *App) GetThemeBgPath() string {
 	return filepath.Join(getThemeDir(), "background.png")
-}
-
-// GetBgImage returns true if background image exists in theme directory
-func (a *App) GetBgImage() (bool, error) {
-	themeDir := getThemeDir()
-	bgImagePath := filepath.Join(themeDir, "background.png")
-
-	if _, err := os.Stat(bgImagePath); err != nil {
-		if os.IsNotExist(err) {
-			return false, nil
-		}
-		return false, err
-	}
-
-	return true, nil
 }
 
 // SettingsResult holds all color settings
@@ -1081,28 +1286,18 @@ func (a *App) GetSettings() (string, error) {
 	return string(data), nil
 }
 
-// ClearThemeFiles removes background image and settings file from theme directory
-func (a *App) ClearThemeFiles() error {
+// clearThemeFiles 删除主题背景图与设置文件，作为清空缓存的一部分（私有，不生成 binding）。
+func clearThemeFiles() {
 	themeDir := getThemeDir()
-
-	// Remove background.png
-	bgImagePath := filepath.Join(themeDir, "background.png")
-	if _, err := os.Stat(bgImagePath); err == nil {
-		if err := os.Remove(bgImagePath); err != nil {
-			log.Printf("[ClearThemeFiles] 删除背景图片失败: %v", err)
+	for _, name := range []string{"background.png", "settings.json"} {
+		p := filepath.Join(themeDir, name)
+		if _, err := os.Stat(p); err == nil {
+			if err := os.Remove(p); err != nil {
+				log.Printf("[ClearThemeFiles] 删除 %s 失败: %v", name, err)
+			}
 		}
 	}
-
-	// Remove settings.json
-	settingsPath := filepath.Join(themeDir, "settings.json")
-	if _, err := os.Stat(settingsPath); err == nil {
-		if err := os.Remove(settingsPath); err != nil {
-			log.Printf("[ClearThemeFiles] 删除设置文件失败: %v", err)
-		}
-	}
-
 	log.Printf("[ClearThemeFiles] 主题文件已清理")
-	return nil
 }
 
 // NetEaseSongDetail 网易云歌曲详情响应
@@ -1118,16 +1313,20 @@ type NetEaseSongDetail struct {
 type NetEaseSearchResult struct {
 	Result struct {
 		Songs []struct {
-			ID     int    `json:"id"`
-			Name   string `json:"name"`
-			Artist string `json:"artist"`
+			ID   int    `json:"id"`
+			Name string `json:"name"`
+			// API 实际返回 artists 数组；若声明成 string 会让整个 json.Unmarshal
+			// 返回 UnmarshalTypeError，导致封面搜索永远失败。字段没被使用，直接忽略。
+			Artists []struct {
+				Name string `json:"name"`
+			} `json:"artists"`
 		} `json:"songs"`
 	} `json:"result"`
 }
 
-// FetchCoverFromNetEase 从网易云获取歌曲封面并保存到 cover 目录
+// fetchCoverFromNetEase 从网易云获取歌曲封面并保存到 cover 目录
 // 返回保存后的封面路径，如果失败返回空字符串
-func (a *App) FetchCoverFromNetEase(artist string, title string, fileBase string) string {
+func (a *App) fetchCoverFromNetEase(artist string, title string, fileBase string) string {
 	if artist == "" && title == "" {
 		log.Printf("[FetchCover] 歌手和歌名都为空，跳过")
 		return ""
@@ -1146,7 +1345,8 @@ func (a *App) FetchCoverFromNetEase(artist string, title string, fileBase string
 	}
 
 	// 搜索歌曲 ID
-	searchURL := fmt.Sprintf("http://music.163.com/api/search/get?s=%s&type=1&limit=100", url.QueryEscape(searchKeyword))
+	// 只取首个匹配结果，limit=100 会白白下载上百首歌的 JSON。
+	searchURL := fmt.Sprintf("http://music.163.com/api/search/get?s=%s&type=1&limit=5", url.QueryEscape(searchKeyword))
 	log.Printf("[FetchCover] 搜索URL: %s", searchURL)
 
 	req, err := http.NewRequest("GET", searchURL, nil)
@@ -1169,7 +1369,7 @@ func (a *App) FetchCoverFromNetEase(artist string, title string, fileBase string
 		return ""
 	}
 
-	body, err := io.ReadAll(resp.Body)
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	if err != nil {
 		log.Printf("[FetchCover] 读取搜索响应失败: %v", err)
 		return ""
@@ -1214,7 +1414,7 @@ func (a *App) FetchCoverFromNetEase(artist string, title string, fileBase string
 		return ""
 	}
 
-	body2, err := io.ReadAll(resp2.Body)
+	body2, err := io.ReadAll(io.LimitReader(resp2.Body, 2<<20))
 	if err != nil {
 		log.Printf("[FetchCover] 读取详情响应失败: %v", err)
 		return ""
@@ -1258,23 +1458,144 @@ func (a *App) FetchCoverFromNetEase(artist string, title string, fileBase string
 		return ""
 	}
 
-	imageData, err := io.ReadAll(resp3.Body)
+	imageData, err := io.ReadAll(io.LimitReader(resp3.Body, 10<<20))
 	if err != nil {
 		log.Printf("[FetchCover] 读取封面数据失败: %v", err)
 		return ""
 	}
+	if len(imageData) == 0 {
+		log.Printf("[FetchCover] 封面数据为空")
+		return ""
+	}
 
 	// 保存封面图片，文件名使用 fileBase（原始文件名规范化后的名称）
-	saveFileName := fileBase + ".jpg"
-	savePath := filepath.Join(coverDir, saveFileName)
+	base := sanitizeFileName(fileBase)
+	if base == "" {
+		base = "cover"
+	}
+	savePath := filepath.Join(coverDir, base+".jpg")
 
 	if err := os.WriteFile(savePath, imageData, 0644); err != nil {
 		log.Printf("[FetchCover] 保存封面失败: %v", err)
 		return ""
 	}
 
+	invalidateCoverIndex()
 	log.Printf("[FetchCover] 封面已保存: %s", savePath)
 	return savePath
+}
+
+// ============== 网络请求去重 / 封面索引缓存 ==============
+
+type inflightCall struct {
+	done chan struct{}
+	val  string
+}
+
+const (
+	negCacheTTL         = 2 * time.Minute
+	coverIndexTTL       = 30 * time.Second
+	netDedupWaitTimeout = 20 * time.Second
+)
+
+var (
+	netCallMu sync.Mutex
+	inflight  = make(map[string]*inflightCall)
+	negCache  = make(map[string]time.Time)
+
+	coverIndexMu sync.RWMutex
+	coverIndex   map[string]string
+	coverIndexAt time.Time
+)
+
+// withNetDedup 把同一 key 的并发请求合并成一次；失败结果短期缓存。
+// 切歌时 GetCover 与 preloadNextCover 常常同时请求同一首，且失败会反复重试，
+// 每次都是 3 个网易云 HTTP 请求，去重后能显著减少网络与主线程 binding 占用。
+func withNetDedup(key string, fn func() string) string {
+	now := time.Now()
+	netCallMu.Lock()
+	if exp, ok := negCache[key]; ok && now.Before(exp) {
+		netCallMu.Unlock()
+		return ""
+	}
+	if c, ok := inflight[key]; ok {
+		netCallMu.Unlock()
+		// 等待方也要有上限，避免某个网络调用卡死时所有 binding 一起被拖住。
+		select {
+		case <-c.done:
+			return c.val
+		case <-time.After(netDedupWaitTimeout):
+			return ""
+		}
+	}
+	c := &inflightCall{done: make(chan struct{})}
+	inflight[key] = c
+	// 顺带清理过期负缓存，避免无限增长
+	if len(negCache) > 128 {
+		for k, exp := range negCache {
+			if !now.Before(exp) {
+				delete(negCache, k)
+			}
+		}
+	}
+	netCallMu.Unlock()
+
+	c.val = fn()
+
+	netCallMu.Lock()
+	if c.val == "" {
+		negCache[key] = time.Now().Add(negCacheTTL)
+	} else {
+		delete(negCache, key)
+	}
+	delete(inflight, key)
+	close(c.done) // 先写 c.val 再 close，等待方通过 <-c.done 可见
+	netCallMu.Unlock()
+	return c.val
+}
+
+func invalidateCoverIndex() {
+	coverIndexMu.Lock()
+	coverIndex = nil
+	coverIndexMu.Unlock()
+}
+
+// getCoverIndex 返回 normalizedBase -> 完整路径 的索引，带 TTL。
+// 原实现每次 GetCover 都 ReadDir + 逐个 normalize，封面越多越慢。
+func getCoverIndex(coverDir string) map[string]string {
+	coverIndexMu.RLock()
+	if coverIndex != nil && time.Since(coverIndexAt) < coverIndexTTL {
+		m := coverIndex
+		coverIndexMu.RUnlock()
+		return m
+	}
+	coverIndexMu.RUnlock()
+
+	coverIndexMu.Lock()
+	defer coverIndexMu.Unlock()
+	if coverIndex != nil && time.Since(coverIndexAt) < coverIndexTTL {
+		return coverIndex
+	}
+	m := make(map[string]string)
+	entries, err := os.ReadDir(coverDir)
+	if err == nil {
+		for _, entry := range entries {
+			if entry.IsDir() {
+				continue
+			}
+			ext := strings.ToLower(filepath.Ext(entry.Name()))
+			if !localImageExts[ext] {
+				continue
+			}
+			base := normalize(strings.TrimSuffix(entry.Name(), ext))
+			if _, ok := m[base]; !ok {
+				m[base] = filepath.Join(coverDir, entry.Name())
+			}
+		}
+	}
+	coverIndex = m
+	coverIndexAt = time.Now()
+	return m
 }
 
 // GetCover returns the path to the cover image for a given artist and title
@@ -1285,31 +1606,17 @@ func (a *App) GetCover(artist string, title string) string {
 	}
 
 	coverDir := filepath.Join(getDataDir(), "cover")
-
-	// Try to find existing cover file
 	keyword := title
 	if artist != "" {
 		keyword = artist + " " + title
 	}
+	normalizedKeyword := normalize(keyword)
 
-	entries, err := os.ReadDir(coverDir)
-	if err == nil {
-		normalizedKeyword := normalize(keyword)
-		for _, entry := range entries {
-			if entry.IsDir() {
-				continue
-			}
-			ext := strings.ToLower(filepath.Ext(entry.Name()))
-			if ext != ".jpg" && ext != ".jpeg" && ext != ".png" && ext != ".webp" && ext != ".gif" && ext != ".bmp" {
-				continue
-			}
-			base := normalize(strings.TrimSuffix(entry.Name(), ext))
-			if base == normalizedKeyword || normalize(base) == normalizedKeyword {
-				return filepath.Join(coverDir, entry.Name())
-			}
-		}
+	if path, ok := getCoverIndex(coverDir)[normalizedKeyword]; ok {
+		return path
 	}
 
-	// No local cover found, download from NetEase
-	return a.FetchCoverFromNetEase(artist, title, normalize(keyword))
+	return withNetDedup("cover:"+normalizedKeyword, func() string {
+		return a.fetchCoverFromNetEase(artist, title, normalizedKeyword)
+	})
 }

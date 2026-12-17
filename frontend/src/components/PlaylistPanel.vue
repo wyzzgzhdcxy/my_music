@@ -1,5 +1,5 @@
 <script lang="ts" setup>
-import { ref, computed, watch } from 'vue'
+import { ref, computed, watch, onUnmounted } from 'vue'
 
 interface Track {
   name: string
@@ -42,6 +42,14 @@ watch(searchQuery, (val) => {
     debouncedQuery.value = val
   }, 150)
 })
+
+onUnmounted(() => {
+  if (searchTimer) clearTimeout(searchTimer)
+})
+
+// 当前曲目路径：搜索过滤后 index 是过滤后下标，不能与原始 currentIndex 直接比较，
+// 用 path 判断才不会把播放指示器标到别的歌上。
+const currentPath = computed(() => props.playlist[props.currentIndex]?.path ?? '')
 
 // 过滤后的播放列表
 const filteredPlaylist = computed(() => {
@@ -86,7 +94,7 @@ function selectTrack(index: number) {
         v-for="(file, index) in filteredPlaylist"
         :key="file.path"
         class="playlist-item"
-        :class="{ playing: index === currentIndex && isPlaying }"
+        :class="{ playing: file.path === currentPath && isPlaying }"
         @click="selectTrack(index)"
       >
         <div class="item-info">
@@ -101,7 +109,7 @@ function selectTrack(index: number) {
             <span class="cover-badge" v-if="file.coverPath && !file.isVideo">图</span>
           </div>
         </div>
-        <div class="playing-indicator" v-if="index === currentIndex && isPlaying">
+        <div class="playing-indicator" v-if="file.path === currentPath && isPlaying">
           <span></span><span></span><span></span>
         </div>
       </div>

@@ -95,13 +95,13 @@ func TestSm2Encrypt() {
 	if err != nil {
 		log.Printf("使用私钥加密失败！")
 	}
-	log.Printf("the encrypt msg  =  ", hex.EncodeToString(encryptBytes))
+	log.Printf("the encrypt msg = %s", hex.EncodeToString(encryptBytes))
 	//用私钥解密msg
 	decrypt, i2 := privateKey.DecryptAsn1(encryptBytes)
 	if i2 != nil {
 		log.Printf("使用私钥解密失败！")
 	}
-	log.Printf("the msg  = ", string(decrypt))
+	log.Printf("the msg = %s", string(decrypt))
 }
 
 // DecompressZip src: 需要解压的zip文件

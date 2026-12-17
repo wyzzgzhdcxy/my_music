@@ -97,11 +97,12 @@
 - **Wails 框架**：原生桌面体验，Go 后端 + Vue.js 前端
 - **本地 HTTP 流**：音频通过本地 HTTP 服务器流式播放，高效利用缓存
 - **Web Audio API**：实时音频分析，驱动可视化音浪效果
-- **目录预扫描**：启动时一次性扫描所有子目录，构建查找表，文件再多也流畅
+- **目录预扫描**：启动时一次性读取音乐目录下的媒体文件，并预建歌词/封面查找表，文件再多也流畅
 - **多源歌词下载**：支持 LRCLIB 和网易云音乐双重来源
 - **FFmpeg 集成**：自动提取视频缩略图
-- **IndexedDB**：浏览器级本地存储，所有设置持久化，关闭再打开也记得
+- **持久化分层**：IndexedDB 存播放状态/音量/窗口状态，主题设置由 Go 侧 `settings.json` 保存，歌词另存 SQLite 缓存
 - **主题系统**：支持主题包导入导出，方便分享和备份个性化设置
+- **本地文件服务安全**：系统分配动态端口 + 每次启动随机路径令牌 + 目录白名单，仅允许读取音乐目录与应用数据目录
 
 ## 安装使用
 
@@ -119,29 +120,29 @@
 
 | 工具 | 版本 |
 |------|------|
-| Go | 1.25+ |
+| Go | 1.27+（go.mod 为 1.27.1） |
 | Node.js | 20+ |
-| Wails CLI | v2.15.0 |
+| Wails CLI | v3.1.0（`wails3`） |
 
 ```bash
 # 克隆项目
 git clone git@github.com:wyzzgzhdcxy/my_music.git
 cd my_music
 
-# 安装 Wails CLI（如未安装）
-go install github.com/wailsapp/wails/v2/cmd/wails@v2.15.0
+# 安装 Wails CLI v3（如未安装）
+go install github.com/wailsapp/wails/v3/cmd/wails3@v3.1.0
 
 # 安装依赖
 go mod download
 cd frontend && npm install && cd ..
 
 # 开发模式运行
-wails dev
+wails3 dev
 
-# 构建发布版本
-wails build
+# 构建发布版本（会自动生成 TS 绑定并构建前端）
+wails3 build
 # 或使用脚本: .\scripts\build-local.ps1
-# 脚本默认会把产物复制到 E:\application\我的工具箱，
+# 部署目录由环境变量 app_output_dir 决定（优先级 -DeployDir > 环境变量 > 兜底），
 # 用 -DeployDir <目录> 覆盖，-NoDeploy 跳过部署
 ```
 
@@ -160,30 +161,28 @@ wails build
 
 ```
 my_music/
+├── main.go                   # Wails 应用入口、单例检测
 ├── app.go                    # Go 后端逻辑
-│   ├── 音频服务器            # HTTP 流媒体服务
-│   ├── 文件扫描              # 音乐/视频文件检索
-│   ├── 元数据提取            # tag 库读取音频标签
+│   ├── 文件扫描              # 音乐/视频文件检索、元数据缓存
 │   ├── 歌词下载              # LRCLIB + 网易云
 │   ├── 封面获取              # 网易云封面下载
 │   ├── 视频缩略图            # FFmpeg 生成
 │   └── 主题管理              # 设置持久化
-├── main.go                   # Wails 应用入口
+├── db.go                     # SQLite 歌词缓存
+├── webview_udf.go            # 共用 WebView2 用户数据目录
+├── internal/wcj-go-common/   # 内联通用库（core / utils / whttp）
+│   └── whttp/file_server.go  # 本地文件/音频流服务
+├── Taskfile.yml              # 构建任务（含 build/Taskfile.yml）
 ├── frontend/
-│   └── src/
-│       ├── App.vue           # Vue 主组件
-│       ├── components/       # Vue 组件
-│       │   ├── MenuPanel.vue
-│       │   ├── PlaylistPanel.vue
-│       │   └── VideoPlayer.vue
-│       └── composables/      # Vue 组合式函数
-│           ├── useAudio.ts
-│           ├── usePlaylist.ts
-│           ├── useVisualizer.ts
-│           ├── useTheme.ts
-│           └── useStorage.ts
+│   ├── src/
+│   │   ├── App.vue           # Vue 主组件
+│   │   ├── components/       # MenuPanel / PlaylistPanel / VideoPlayer
+│   │   └── composables/      # useAudio / usePlaylist / useVisualizer / useTheme / useStorage
+│   ├── bindings/             # wails3 generate bindings 自动生成（TS）
+│   └── dist/                 # 前端构建产物（go:embed）
+├── scripts/                  # 本地构建与发布脚本
 ├── doc/                      # 文档图片
-└── build/                    # 构建资源
+└── build/                    # 构建资源（图标、info、Taskfile）
 ```
 
 ## 界面预览
