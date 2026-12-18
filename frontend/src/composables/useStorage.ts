@@ -7,7 +7,6 @@ const DB_KEY_ALWAYS_ON_TOP = 'my_music_always_on_top'
 const DB_KEY_PLAY_STATE = 'my_music_play_state'
 const DB_KEY_VOLUME = 'my_music_volume'
 const DB_KEY_PLAY_MODE = 'my_music_play_mode'
-const DB_KEY_VIDEO_RESOLUTIONS = 'my_music_video_resolutions'
 const DB_KEY_WINDOW_STATE = 'my_music_window_state'
 
 // 主题颜色统一由 Go 侧 settings.json 管理（见 useTheme），IndexedDB 只存运行时状态。
@@ -112,17 +111,6 @@ export async function getPlayModeDB(): Promise<'sequence' | 'loop' | 'random'> {
 
 export async function setPlayModeDB(mode: 'sequence' | 'loop' | 'random'): Promise<void> {
   return dbSet(DB_KEY_PLAY_MODE, mode)
-}
-
-// Video resolutions
-export async function getVideoResolutions(): Promise<Record<string, string>> {
-  return dbGet(DB_KEY_VIDEO_RESOLUTIONS, {})
-}
-
-export async function setVideoResolution(path: string, resolution: string): Promise<void> {
-  const resolutions = await getVideoResolutions()
-  resolutions[path] = resolution
-  return dbSet(DB_KEY_VIDEO_RESOLUTIONS, resolutions)
 }
 
 // Window state

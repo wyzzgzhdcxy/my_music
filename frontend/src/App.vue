@@ -1,19 +1,17 @@
 <script lang="ts" setup>
-import { ref, onMounted, onUnmounted, computed, watch, nextTick } from 'vue'
+import { ref, onMounted, onUnmounted, computed, nextTick } from 'vue'
 import { App } from '../bindings/my_music'
 import { Window } from '@wailsio/runtime'
 import PlaylistPanel from './components/PlaylistPanel.vue'
 import MenuPanel from './components/MenuPanel.vue'
-import VideoPlayer from './components/VideoPlayer.vue'
 import { useTheme } from './composables/useTheme'
 import { useVisualizer } from './composables/useVisualizer'
-import { usePlaylist, type MediaFile } from './composables/usePlaylist'
+import { usePlaylist } from './composables/usePlaylist'
 import { useAudio } from './composables/useAudio'
 import {
   getAlwaysOnTop, setAlwaysOnTopState,
   getMusicDir, setMusicDir,
   getPlayState, setPlayState,
-  getVideoResolutions, setVideoResolution,
   getWindowState, setWindowState
 } from './composables/useStorage'
 
@@ -40,7 +38,7 @@ const audioPlayer = useAudio({
   },
   onLoadedMetadata: () => {
     const track = playlistState.playlist.value[playlistState.currentIndex.value]
-    if (track && !track.isVideo) {
+    if (track) {
       loadLyric(track.lyricPath || '', track.artist || '', track.title || '', track.path, audioPlayer.duration.value)
     }
   },
@@ -143,17 +141,11 @@ const audioExtRegex = /\.[^.]+$/
 // Music directory
 const musicDir = ref('')
 
-// Video
-const isVideoMode = ref(false)
-const isVideoFullscreen = ref(false)
-const videoPlayerRef = ref<InstanceType<typeof VideoPlayer> | null>(null)
-
 // Window state
 const isSmallScreen = ref(false)
 const isMiniMode = ref(false)
 const alwaysOnTop = ref(false)
 const isMinimized = ref(false)
-const wasVideoPlaying = ref(false)
 const isMaximized = ref(false)
 const miniModeRestorePos = ref({ x: 0, y: 0 })
 const miniModeRestoreSize = ref({ width: 924, height: 568 })
@@ -172,15 +164,7 @@ const trackTitle = computed(() => {
 })
 
 const titlebarTitle = computed(() => {
-  const mode = isVideoMode.value ? '视频' : '音乐'
-  return trackTitle.value === '未选择' ? '我的音乐盒' : `${mode} - ${trackTitle.value}`
-})
-
-// 当前视频的缩略图URL
-const videoThumbnailUrl = computed(() => {
-  const track = playlistState.currentTrack.value
-  if (!track?.thumbnailPath || !whttpAddr.value) return ''
-  return `${whttpAddr.value}/file?path=${encodeURIComponent(track.thumbnailPath)}`
+  return trackTitle.value === '未选择' ? '我的音乐盒' : `音乐 - ${trackTitle.value}`
 })
 
 const volumeIcon = computed(() => {
@@ -219,10 +203,7 @@ async function toggleSmallScreen() {
     Window.SetMaxSize(0, 0)
     Window.SetSize(smallScreenRestoreSize.value.width, smallScreenRestoreSize.value.height)
     Window.SetPosition(pos.x + SMALL_WIDTH - smallScreenRestoreSize.value.width, pos.y)
-    // 视频模式下不限制最小尺寸，允许用户自由缩放窗口
-    if (!isVideoMode.value) {
-      Window.SetMinSize(FULL_WIDTH, FULL_HEIGHT)
-    }
+    Window.SetMinSize(FULL_WIDTH, FULL_HEIGHT)
   }
 }
 
@@ -252,10 +233,7 @@ async function toggleMiniMode() {
     Window.SetMaxSize(0, 0)
     Window.SetSize(restoreWidth, restoreHeight)
     Window.SetPosition(miniModeRestorePos.value.x, miniModeRestorePos.value.y)
-    // 视频模式下不限制最小尺寸，允许用户自由缩放窗口
-    if (!isVideoMode.value) {
-      Window.SetMinSize(restoreWidth, restoreHeight)
-    }
+    Window.SetMinSize(restoreWidth, restoreHeight)
     alwaysOnTop.value = miniModeRestoreAlwaysOnTop.value
     Window.SetAlwaysOnTop(alwaysOnTop.value)
     setAlwaysOnTopState(alwaysOnTop.value)
@@ -291,7 +269,7 @@ let lyricRequestId = 0
 
 /**
  * 退出前的前端清理：全部同步完成，且不再发起 Window.* 等运行时调用。
- * 关键是先停掉两个轮询定时器（200ms / 1000ms 各一次 IPC），
+ * 关键是先停掉两个轮询定时器（400ms / 2000ms 各一次 IPC），
  * 否则 WebView2 销毁过程中仍有调用打向正在销毁的窗口，容易造成死锁。
  */
 function prepareForQuit() {
@@ -321,7 +299,6 @@ function prepareForQuit() {
   window.removeEventListener('keydown', handleKeydown)
   window.removeEventListener('focus', handleWindowFocus)
   window.removeEventListener('beforeunload', handleBeforeUnload)
-  window.removeEventListener('wheel', handleWheel)
   // 不再 setTimeout 关闭 IndexedDB：进程会在百毫秒内结束，
   // 由 WebView2 进程退出时自动释放，延后 close 反而会打断异步写入。
 }
@@ -370,12 +347,6 @@ function onWindowRestore() {
     if (audioPlayer.isPlaying.value) {
       visualizer.startVisualizer()
     }
-    if (wasVideoPlaying.value && isVideoMode.value) {
-      nextTick(() => {
-        videoPlayerRef.value?.play()
-      })
-      wasVideoPlaying.value = false
-    }
   }
 }
 
@@ -396,7 +367,6 @@ function startMinimizePolling() {
       const isMin = await Window.IsMinimised()
       if (isMin && !isMinimized.value) {
         isMinimized.value = true
-        wasVideoPlaying.value = isVideoMode.value && audioPlayer.isPlaying.value
         if (audioPlayer.isPlaying.value) {
           visualizer.stopVisualizer()
         }
@@ -404,12 +374,6 @@ function startMinimizePolling() {
         isMinimized.value = false
         if (audioPlayer.isPlaying.value) {
           visualizer.startVisualizer()
-        }
-        if (wasVideoPlaying.value && isVideoMode.value) {
-          nextTick(() => {
-            videoPlayerRef.value?.play()
-          })
-          wasVideoPlaying.value = false
         }
       }
     } catch {
@@ -458,10 +422,7 @@ async function restoreWindowState() {
       if (state.x >= 0 && state.y >= 0) {
         Window.SetPosition(state.x, state.y)
         Window.SetSize(state.width, state.height)
-        // 视频模式下不设置最小尺寸限制，允许自由缩放
-        if (!isVideoMode.value) {
-          Window.SetMinSize(FULL_WIDTH, FULL_HEIGHT)
-        }
+        Window.SetMinSize(FULL_WIDTH, FULL_HEIGHT)
       }
     }
   } catch (e) {
@@ -556,32 +517,7 @@ function loadTrack(index: number) {
   const track = playlistState.playlist.value[index]
   if (!track || !audioPlayer.streamUrl.value) return
 
-  if (!track.isVideo) {
-    audioPlayer.isAudioLoading.value = true
-  } else {
-    isVideoLoading.value = true
-  }
-
-  // Stop other source
-  if (track.isVideo) {
-    audioPlayer.audio.pause()
-    audioPlayer.audio.src = ''
-    // 视频使用 /file 接口（/audio 只支持音频格式）
-    const videoSrc = `${whttpAddr.value}/file?path=${encodeURIComponent(track.path)}`
-    // 计算视频封面缩略图URL
-    const thumbUrl = track.thumbnailPath
-      ? `${whttpAddr.value}/file?path=${encodeURIComponent(track.thumbnailPath)}`
-      : ''
-    nextTick(() => {
-      videoPlayerRef.value?.loadSrc(videoSrc, thumbUrl)
-    })
-  } else {
-    if (videoPlayerRef.value) {
-      videoPlayerRef.value.pause()
-    }
-    audioPlayer.loadTrack(track.path)
-  }
-
+  audioPlayer.loadTrack(track.path)
   audioPlayer.currentTime.value = 0
   audioPlayer.duration.value = 0
   lyricLines.value = []
@@ -610,11 +546,7 @@ function loadTrack(index: number) {
   }
 
   if (audioPlayer.isPlaying.value) {
-    if (track.isVideo) {
-      pendingVideoPlay.value = true
-    } else {
-      audioPlayer.play()
-    }
+    audioPlayer.play()
   }
 
   // 预加载下一首歌曲的封面
@@ -623,22 +555,22 @@ function loadTrack(index: number) {
 
 // 预加载下一首歌曲的封面
 function preloadNextCover() {
-  const filtered = playlistState.filteredPlaylist.value
-  if (filtered.length === 0) return
+  const list = playlistState.playlist.value
+  if (list.length === 0) return
 
-  const currentIdx = playlistState.currentFilteredIndex.value
+  const currentIdx = playlistState.currentIndex.value
   let nextIdx: number
 
   if (playlistState.playMode.value === 'loop') {
     // 单曲循环时不预加载下一首
     return
   } else if (playlistState.playMode.value === 'random') {
-    nextIdx = Math.floor(Math.random() * filtered.length)
+    nextIdx = Math.floor(Math.random() * list.length)
   } else {
-    nextIdx = (currentIdx + 1) % filtered.length
+    nextIdx = (currentIdx + 1) % list.length
   }
 
-  const nextTrack = filtered[nextIdx]
+  const nextTrack = list[nextIdx]
   if (!nextTrack) return
 
   // 如果已经有封面则不需要预加载
@@ -655,12 +587,7 @@ function preloadNextCover() {
 // ============== Playback Controls ==============
 function togglePlay() {
   if (!playlistState.currentTrack.value.path) return
-  const track = playlistState.playlist.value[playlistState.currentIndex.value]
-  if (track?.isVideo) {
-    videoPlayerRef.value?.togglePlay()
-  } else {
-    audioPlayer.togglePlay()
-  }
+  audioPlayer.togglePlay()
 }
 
 function prevTrack() {
@@ -671,31 +598,19 @@ function prevTrack() {
 }
 
 function handleTrackEnded() {
-  const newIndex = playlistState.nextTrack(playlistState.playlist.value[playlistState.currentIndex.value])
+  const newIndex = playlistState.nextTrack()
   if (newIndex >= 0) {
     loadTrack(newIndex)
-    // 视频模式下等待 canplay 事件后再播放，音频模式下直接播放
-    const track = playlistState.playlist.value[playlistState.currentIndex.value]
-    if (track?.isVideo) {
-      pendingVideoPlay.value = true
-    } else {
-      audioPlayer.play()
-    }
+    audioPlayer.play()
   }
 }
 
 function nextTrack() {
-  const newIndex = playlistState.nextTrack(playlistState.playlist.value[playlistState.currentIndex.value])
+  const newIndex = playlistState.nextTrack()
   if (newIndex >= 0) {
     if (playlistState.playMode.value === 'loop') {
-      const track = playlistState.playlist.value[playlistState.currentIndex.value]
-      if (track?.isVideo) {
-        videoPlayerRef.value?.seek(0)
-        videoPlayerRef.value?.play()
-      } else {
-        audioPlayer.seek(0)
-        audioPlayer.play()
-      }
+      audioPlayer.seek(0)
+      audioPlayer.play()
     } else {
       loadTrack(newIndex)
     }
@@ -711,12 +626,7 @@ function selectTrack(index: number) {
   loadTrack(index)
   audioPlayer.isPlaying.value = true
   showPlaylist.value = false
-  const track = playlistState.playlist.value[index]
-  if (track?.isVideo) {
-    videoPlayerRef.value?.play()
-  } else {
-    audioPlayer.play()
-  }
+  audioPlayer.play()
   saveCurrentPlayState()
 }
 
@@ -727,131 +637,17 @@ function seekProgress(e: MouseEvent) {
   const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width))
   const targetTime = ratio * audioPlayer.duration.value
   audioPlayer.currentTime.value = targetTime
-  const currentTrackItem = playlistState.playlist.value[playlistState.currentIndex.value]
-  if (currentTrackItem?.isVideo) {
-    videoPlayerRef.value?.seek(targetTime)
-  } else {
-    audioPlayer.seek(targetTime)
-  }
-}
-
-function toggleVideoFullscreen() {
-  isVideoFullscreen.value = !isVideoFullscreen.value
-  if (isVideoFullscreen.value) {
-    Window.Fullscreen()
-  } else {
-    Window.UnFullscreen()
-  }
+  audioPlayer.seek(targetTime)
 }
 
 function changeVolume(e: Event) {
   const input = e.target as HTMLInputElement
   const vol = parseInt(input.value)
   audioPlayer.setVolume(vol)
-  videoPlayerRef.value?.setVolume(vol)
 }
 
 function togglePlaylist() {
   showPlaylist.value = !showPlaylist.value
-}
-
-// Video loading ref
-const isVideoLoading = ref(false)
-// 视频准备好后自动播放的标记
-const pendingVideoPlay = ref(false)
-
-// Video event handlers
-function onVideoCanplay() {
-  if (pendingVideoPlay.value) {
-    pendingVideoPlay.value = false
-    videoPlayerRef.value?.play()
-  }
-}
-
-async function fitWindowToVideo() {
-  const videoEl = videoPlayerRef.value?.video
-  if (!videoEl || videoEl.videoWidth <= 0 || videoEl.videoHeight <= 0) return
-  showMenu.value = false
-
-  const videoW = videoEl.videoWidth
-  const videoH = videoEl.videoHeight
-  const titlebarH = 30
-
-  // WebView2 无边框窗口存在外框与内容区的偏移，通过当前窗口反算
-  const curSize = await Window.Size()
-  const insetW = curSize.width - window.innerWidth
-  const insetH = curSize.height - window.innerHeight
-
-  // 屏幕限制：不超过屏幕的 90%
-  const screenW = window.screen.availWidth
-  const screenH = window.screen.availHeight
-  const maxW = Math.round(screenW * 0.9)
-  const maxH = Math.round(screenH * 0.9)
-
-  let targetW = videoW + insetW
-  let targetH = videoH + titlebarH + insetH
-
-  // 如果超过屏幕限制，等比缩放（内容区缩放）
-  const contentMaxW = maxW - insetW
-  const contentMaxH = maxH - titlebarH - insetH
-  if (videoW > contentMaxW || videoH > contentMaxH) {
-    const scale = Math.min(contentMaxW / videoW, contentMaxH / videoH)
-    targetW = Math.round(videoW * scale) + insetW
-    targetH = Math.round(videoH * scale) + titlebarH + insetH
-  }
-
-  // 最小窗口尺寸
-  targetW = Math.max(targetW, 320)
-  targetH = Math.max(targetH, 200)
-
-  const pos = await Window.Position()
-  const size = await Window.Size()
-  const newX = pos.x + Math.round((size.width - targetW) / 2)
-  const newY = pos.y + Math.round((size.height - targetH) / 2)
-
-  Window.SetSize(targetW, targetH)
-  Window.SetPosition(Math.max(0, newX), Math.max(0, newY))
-}
-
-function onVideoLoadedmetadata(durationVal: number) {
-  isVideoLoading.value = false
-  audioPlayer.duration.value = durationVal
-  // Save video resolution
-  if (videoPlayerRef.value?.video) {
-    const v = videoPlayerRef.value.video
-    if (v.videoWidth > 0 && v.videoHeight > 0) {
-      const resolution = `${v.videoWidth}x${v.videoHeight}`
-      const currentPath = playlistState.playlist.value[playlistState.currentIndex.value]?.path
-      if (currentPath && !playlistState.videoResolutions.value[currentPath]) {
-        playlistState.videoResolutions.value[currentPath] = resolution
-        setVideoResolution(currentPath, resolution)
-      }
-    }
-  }
-}
-
-function onVideoTimeupdate(time: number) {
-  audioPlayer.currentTime.value = time
-  maybeSavePlayState()
-}
-
-function onVideoEnded() {
-  handleTrackEnded()
-}
-
-function onVideoError(msg: string) {
-  isVideoLoading.value = false
-  showToastMsg('视频加载失败，请尝试播放其他文件', 'error')
-}
-
-function onVideoPlay() {
-  audioPlayer.isPlaying.value = true
-  saveCurrentPlayState()
-}
-
-function onVideoPause() {
-  audioPlayer.isPlaying.value = false
-  saveCurrentPlayState()
 }
 
 // ============== Click Outside ==============
@@ -883,50 +679,16 @@ function handleKeydown(e: KeyboardEvent) {
       break
     case 'ArrowLeft':
       e.preventDefault()
-      if (isVideoMode.value) {
-        const v = videoPlayerRef.value?.video
-        if (v) v.currentTime = Math.max(0, v.currentTime - 10)
-      } else {
-        audioPlayer.seek(Math.max(0, audioPlayer.currentTime.value - 10))
-      }
+      audioPlayer.seek(Math.max(0, audioPlayer.currentTime.value - 10))
       break
     case 'ArrowRight':
       e.preventDefault()
-      if (isVideoMode.value) {
-        const v = videoPlayerRef.value?.video
-        if (v) v.currentTime = Math.min(audioPlayer.duration.value, v.currentTime + 10)
-      } else {
-        audioPlayer.seek(Math.min(audioPlayer.duration.value, audioPlayer.currentTime.value + 10))
-      }
+      audioPlayer.seek(Math.min(audioPlayer.duration.value, audioPlayer.currentTime.value + 10))
       break
     case 'KeyM':
       e.preventDefault()
       audioPlayer.toggleMute()
       break
-    case 'F11':
-      e.preventDefault()
-      if (isVideoMode.value) {
-        toggleVideoFullscreen()
-      }
-      break
-  }
-}
-
-// ============== Mouse Wheel ==============
-function handleWheel(e: WheelEvent) {
-  // 只在视频模式下处理，且不在输入框上
-  if (!isVideoMode.value) return
-  if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return
-
-  // 防止误触进度条等情况，只在视频区域处理
-  const videoContainer = document.querySelector('.video-container')
-  if (!videoContainer?.contains(e.target as Node)) return
-
-  // 滚轮向上滚动（deltaY < 0）切换上一首，向下滚动（deltaY > 0）切换下一首
-  if (e.deltaY < 0) {
-    prevTrack()
-  } else {
-    nextTrack()
   }
 }
 
@@ -1018,14 +780,8 @@ async function loadPlaylist() {
   const result = await App.GetMediaFiles(dir)
 
   const files = result.files ?? []
-  playlistState.setPlaylist(files, result.isVideoMode)
-  isVideoMode.value = result.isVideoMode
-  // 视频模式下清除窗口尺寸限制
-  if (result.isVideoMode) {
-    Window.SetMinSize(0, 0)
-    Window.SetMaxSize(0, 0)
-  }
-  const scanElapsed = Date.now() - loadStart
+  playlistState.setPlaylist(files)
+    const scanElapsed = Date.now() - loadStart
   App.LogMessage(`[前端] GetMediaFiles 扫描完成，共 ${files.length} 个文件 (耗时 ${scanElapsed}ms)`)
 
   if (files.length > 0) {
@@ -1049,9 +805,6 @@ async function selectMusicFolder() {
     if (!path) return
 
     audioPlayer.pauseAndClear()
-    if (videoPlayerRef.value) {
-      videoPlayerRef.value.stopAndClear()
-    }
     audioPlayer.isPlaying.value = false
     audioPlayer.currentTime.value = 0
     audioPlayer.duration.value = 0
@@ -1068,20 +821,11 @@ async function selectMusicFolder() {
     const result = await App.GetMediaFiles(path)
 
     const files = result.files ?? []
-    playlistState.setPlaylist(files, result.isVideoMode)
-    isVideoMode.value = result.isVideoMode
-    // 视频模式下清除窗口尺寸限制
-    if (result.isVideoMode) {
-      Window.SetMinSize(0, 0)
-      Window.SetMaxSize(0, 0)
-    }
-
+    playlistState.setPlaylist(files)
+    
     if (files.length > 0) {
       playlistState.currentIndex.value = 0
       await nextTick()
-      if (result.isVideoMode) {
-        isVideoLoading.value = true
-      }
       loadTrack(0)
     } else {
       showSetupPrompt.value = true
@@ -1098,14 +842,8 @@ async function refreshPlaylist() {
   try {
     const result = await App.GetMediaFiles(musicDir.value)
     const files = result.files ?? []
-    playlistState.setPlaylist(files, result.isVideoMode)
-    isVideoMode.value = result.isVideoMode
-    // 视频模式下清除窗口尺寸限制
-    if (result.isVideoMode) {
-      Window.SetMinSize(0, 0)
-      Window.SetMaxSize(0, 0)
-    }
-
+    playlistState.setPlaylist(files)
+    
     // 如果当前播放的曲目已不存在，重置
     if (playlistState.currentIndex.value >= files.length) {
       playlistState.currentIndex.value = 0
@@ -1113,6 +851,31 @@ async function refreshPlaylist() {
 
     if (files.length > 0 && playlistState.currentIndex.value < files.length) {
       loadTrack(playlistState.currentIndex.value)
+    }
+  } catch (e) {
+    console.error('刷新播放列表失败:', e)
+  }
+}
+
+// ============== Online Download Refresh ==============
+function handleNotify(message: string, type: 'success' | 'error' = 'success') {
+  showToastMsg(message, type)
+}
+
+// 网络歌曲下载完成后刷新本地播放列表；保留当前播放曲目，不重新加载音频，避免打断播放。
+async function refreshAfterDownload() {
+  if (!musicDir.value) return
+  try {
+    const currentPath = playlistState.playlist.value[playlistState.currentIndex.value]?.path
+    const result = await App.GetMediaFiles(musicDir.value)
+    const files = result.files ?? []
+    playlistState.setPlaylist(files)
+
+    const newIndex = currentPath ? files.findIndex(f => f.path === currentPath) : -1
+    if (newIndex >= 0) {
+      playlistState.currentIndex.value = newIndex
+    } else if (playlistState.currentIndex.value >= files.length) {
+      playlistState.currentIndex.value = 0
     }
   } catch (e) {
     console.error('刷新播放列表失败:', e)
@@ -1136,7 +899,6 @@ async function clearCache() {
       showSetupPrompt.value = true
       audioPlayer.pauseAndClear()
       audioPlayer.isPlaying.value = false
-      isVideoMode.value = false
       alwaysOnTop.value = false
       void Window.SetAlwaysOnTop(false).catch(() => {})
       void setAlwaysOnTopState(false).catch(() => {})
@@ -1153,30 +915,6 @@ async function clearCache() {
 async function openCacheFolder() {
   await App.OpenCacheFolder()
 }
-
-// ============== Watch video mode ==============
-watch(isVideoMode, (newVal) => {
-  if (newVal) {
-    nextTick(() => {
-      // 视频模式下清除窗口尺寸限制，允许自由缩放
-      Window.SetMinSize(0, 0)
-      Window.SetMaxSize(0, 0)
-    })
-  }
-})
-
-// ============== Watch minimize state - restore video on unminimize ==============
-watch(isMinimized, (newVal, oldVal) => {
-  if (oldVal === true && newVal === false && isVideoMode.value) {
-    // Coming out of minimized mode while in video mode - reload video
-    nextTick(() => {
-      const idx = playlistState.currentIndex.value
-      if (idx >= 0) {
-        loadTrack(idx)
-      }
-    })
-  }
-})
 
 // 歌词高亮由 currentLyricIndex / lyricDisplayLines 这两个 computed 驱动，
 // 不需要额外的空 watch（原实现每次 timeupdate 都触发一次空回调）。
@@ -1206,7 +944,6 @@ onMounted(async () => {
   stepStart = Date.now()
   audioPlayer.initVolume()
   playlistState.initPlayMode()
-  playlistState.videoResolutions.value = await getVideoResolutions()
   await restorePlayState()
   App.LogMessage(`[前端]   - 播放状态恢复 耗时: ${Date.now() - stepStart}ms`)
   stepStart = Date.now()
@@ -1217,7 +954,6 @@ onMounted(async () => {
   window.addEventListener('keydown', handleKeydown)
   window.addEventListener('focus', handleWindowFocus)
   window.addEventListener('beforeunload', handleBeforeUnload)
-  window.addEventListener('wheel', handleWheel)
   const mountElapsed = Date.now() - mountStart
   App.LogMessage(`[前端] onMounted 完成，界面已渲染 (耗时 ${mountElapsed}ms)`)
 })
@@ -1272,7 +1008,6 @@ onUnmounted(() => {
             :isSmallScreen="isSmallScreen"
             :isMiniMode="isMiniMode"
             :alwaysOnTop="alwaysOnTop"
-            :isVideoMode="isVideoMode"
             @selectFolder="selectMusicFolder(); showMenu = false"
             @selectBgImage="theme.saveBgImage(); showMenu = false"
             @toggleBgImageEnabled="theme.updateBgImageEnabled(!theme.bgImageEnabled.value); showMenu = false"
@@ -1281,7 +1016,6 @@ onUnmounted(() => {
             @toggleSmallScreen="toggleSmallScreen(); showMenu = false"
             @toggleMiniMode="toggleMiniMode(); showMenu = false"
             @toggleAlwaysOnTop="toggleAlwaysOnTop(); showMenu = false"
-            @fitToVideo="fitWindowToVideo()"
             @update:bgColor="theme.updateBgColor"
             @update:btnColor="theme.updateBtnColor"
             @update:vizColor="theme.updateVizColor"
@@ -1325,24 +1059,8 @@ onUnmounted(() => {
       {{ toastMessage }}
     </div>
 
-    <!-- 视频播放区域 -->
-    <VideoPlayer
-      v-if="isVideoMode && !isMiniMode && !isMinimized"
-      ref="videoPlayerRef"
-      :thumbnail="videoThumbnailUrl"
-      :isFullscreen="isVideoFullscreen"
-      @dblclick-fullscreen="toggleVideoFullscreen"
-      @loadedmetadata="onVideoLoadedmetadata"
-      @timeupdate="onVideoTimeupdate"
-      @canplay="onVideoCanplay"
-      @ended="onVideoEnded"
-      @error="onVideoError"
-      @play="onVideoPlay"
-      @pause="onVideoPause"
-    />
-
     <!-- 主内容区 -->
-    <div class="main-content" :class="{ 'small-screen': isSmallScreen }" v-show="!showSetupPrompt && !isMiniMode && !isMinimized && !isVideoMode">
+    <div class="main-content" :class="{ 'small-screen': isSmallScreen }" v-show="!showSetupPrompt && !isMiniMode && !isMinimized">
       <div class="album-wrapper" v-if="!isSmallScreen">
         <div class="album-glow"></div>
         <div class="album-cover">
@@ -1499,9 +1217,11 @@ onUnmounted(() => {
         :isPlaying="audioPlayer.isPlaying.value"
         :embeddedLyricPaths="embeddedLyricPaths"
         :isSmallScreen="isSmallScreen"
-        :videoResolutions="(playlistState.videoResolutions.value as Record<string, string>)"
+        :musicDir="musicDir"
         @select="selectTrack"
         @refresh="refreshPlaylist"
+        @notify="handleNotify"
+        @downloaded="refreshAfterDownload"
       />
     </Transition>
   </div>

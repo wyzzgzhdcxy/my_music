@@ -61,34 +61,19 @@ func getOnQuit() func() {
 
 var allowedExts = map[string]bool{
 	".jpg": true, ".jpeg": true, ".png": true, ".gif": true, ".bmp": true,
-	".webp": true, ".svg": true, ".ico": true, ".tiff": true, ".tif": true,
-	".heic": true, ".heif": true, ".psd": true, ".raw": true, ".dng": true,
-	".cr2": true, ".nef": true, ".arw": true, ".jp2": true, ".j2k": true,
-	".icns": true, ".wbmp": true, ".jxr": true, ".hdp": true, ".wdp": true,
+	".webp": true, ".ico": true, ".tiff": true, ".tif": true,
 	".mp3": true, ".wav": true, ".flac": true, ".ogg": true, ".aac": true,
 	".m4a": true, ".wma": true, ".ape": true, ".opus": true, ".alac": true,
 	".ac3": true, ".dts": true, ".aiff": true, ".aif": true, ".mid": true,
 	".midi": true, ".oga": true, ".spx": true, ".amr": true, ".mmf": true,
-	".mp4": true, ".avi": true, ".mkv": true, ".mov": true, ".webm": true,
-	".flv": true, ".wmv": true, ".m4v": true, ".3gp": true, ".mpeg": true,
-	".mpg": true, ".mpv": true, ".ts": true, ".m2ts": true, ".mts": true,
-	".vob": true, ".ogv": true, ".rm": true, ".rmvb": true, ".qt": true,
-	".swf": true, ".f4v": true, ".smil": true,
 }
 
 var allowedImageExts = map[string]bool{
 	".jpg": true, ".jpeg": true, ".png": true, ".webp": true, ".gif": true, ".bmp": true,
 }
 
-var audioExts = map[string]bool{
-	".mp3": true, ".wav": true, ".flac": true, ".ogg": true, ".aac": true,
-	".m4a": true, ".wma": true, ".ape": true, ".opus": true, ".alac": true,
-	".aiff": true, ".aif": true, ".mid": true, ".midi": true, ".oga": true,
-	".spx": true, ".amr": true, ".mmf": true,
-}
-
 // Server 持有一个可关闭的文件服务器。退出时必须调用 Shutdown，
-// 否则 WebView2 里正在播放的 <audio>/<video> 会保持长连接，
+// 否则 WebView2 里正在播放的 <audio> 会保持长连接，
 // 销毁窗口时 WebView2 会一直等这些请求结束，表现为「点关闭卡死」。
 type Server struct {
 	srv    *http.Server
@@ -113,7 +98,7 @@ func Token() string {
 	return serverToken
 }
 
-// SetAllowedRoots 设置允许 /file、/audio 读取的根目录（绝对路径），
+// SetAllowedRoots 设置允许 /file 读取的根目录（绝对路径），
 // 之外的任意路径一律 403。会整体替换旧值。
 func SetAllowedRoots(roots ...string) {
 	cleaned := make([]string, 0, len(roots))
@@ -222,14 +207,12 @@ func dispatch(w http.ResponseWriter, r *http.Request, token string) {
 	switch endpoint {
 	case "/file":
 		fileHandler(w, r)
-	case "/audio":
-		audioHandler(w, r)
 	case "/activate":
 		activateHandler(w, r)
 	case "/quit":
 		quitHandler(w, r)
 	default:
-		_, _ = w.Write([]byte("文件服务器\n用法:\n  /file?path=文件完整路径   (通用文件，支持图片/音频/视频)\n  /audio?path=音频路径     (音频流，支持拖动/进度)\n"))
+		_, _ = w.Write([]byte("文件服务器\n用法:\n  /file?path=文件完整路径   (图片或音频，音频支持 Range 拖动)\n"))
 	}
 }
 
@@ -309,7 +292,7 @@ func fileHandler(w http.ResponseWriter, r *http.Request) {
 
 	ext := strings.ToLower(filepath.Ext(cleanPath))
 	if !allowedExts[ext] {
-		http.Error(w, "不支持的文件类型，仅允许图片、音频、视频文件", http.StatusForbidden)
+		http.Error(w, "不支持的文件类型，仅允许图片、音频文件", http.StatusForbidden)
 		return
 	}
 
@@ -326,8 +309,8 @@ func fileHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 音视频走带 context 的传输，退出时能立刻中止。
-	serveMedia(w, r, cleanPath, contentType, info.Size(), info.ModTime().UnixNano(), false)
+	// 音频走带 context 的传输，退出时能立刻中止。
+	serveMedia(w, r, cleanPath, contentType, info.Size())
 }
 
 func activateHandler(w http.ResponseWriter, r *http.Request) {
@@ -353,61 +336,6 @@ func quitHandler(w http.ResponseWriter, r *http.Request) {
 		// 不能在 handler 里同步调用：退出流程会 Shutdown 掉自身所在的 server。
 		go fn()
 	}
-}
-
-func audioContentType(ext string) string {
-	switch ext {
-	case ".wav":
-		return "audio/wav"
-	case ".flac":
-		return "audio/flac"
-	case ".m4a":
-		return "audio/mp4"
-	case ".ogg":
-		return "audio/ogg"
-	case ".aac":
-		return "audio/aac"
-	case ".mp3":
-		return "audio/mpeg"
-	}
-	return "audio/mpeg"
-}
-
-func audioHandler(w http.ResponseWriter, r *http.Request) {
-	filePath := r.URL.Query().Get("path")
-	if filePath == "" {
-		http.Error(w, "请提供 path 参数\n例: /audio?path=E:/music/song.mp3", http.StatusBadRequest)
-		return
-	}
-
-	cleanPath, ok := cleanRequestedPath(filePath)
-	if !ok {
-		http.Error(w, "非法路径或不在允许的目录内", http.StatusForbidden)
-		return
-	}
-
-	info, err := os.Stat(cleanPath)
-	if err != nil {
-		if os.IsNotExist(err) {
-			http.Error(w, "文件不存在: "+cleanPath, http.StatusNotFound)
-		} else {
-			http.Error(w, "无法访问: "+err.Error(), http.StatusInternalServerError)
-		}
-		return
-	}
-
-	if info.IsDir() {
-		http.Error(w, "暂不支持目录访问", http.StatusForbidden)
-		return
-	}
-
-	ext := strings.ToLower(filepath.Ext(cleanPath))
-	if !audioExts[ext] {
-		http.Error(w, "不支持的音频格式", http.StatusForbidden)
-		return
-	}
-
-	serveMedia(w, r, cleanPath, audioContentType(ext), info.Size(), info.ModTime().UnixNano(), true)
 }
 
 // cleanRequestedPath 统一做路径归一化、越权检查与根目录白名单检查。
@@ -476,24 +404,14 @@ func writeRangeNotSatisfiable(w http.ResponseWriter, fileSize int64) {
 	http.Error(w, "Range 不满足", http.StatusRequestedRangeNotSatisfiable)
 }
 
-// serveMedia 支持 Range 的可中断媒体传输，供 /file 与 /audio 共用。
-func serveMedia(w http.ResponseWriter, r *http.Request, path, contentType string, fileSize, modTime int64, etagEnabled bool) {
+// serveMedia 支持 Range 的可中断音频传输（/file 专用）。
+func serveMedia(w http.ResponseWriter, r *http.Request, path, contentType string, fileSize int64) {
 	file, err := os.Open(path)
 	if err != nil {
 		http.Error(w, "无法打开文件: "+err.Error(), http.StatusInternalServerError)
 		return
 	}
 	defer file.Close()
-
-	if etagEnabled {
-		etag := fmt.Sprintf(`"%x"`, modTime)
-		w.Header().Set("ETag", etag)
-		w.Header().Set("Cache-Control", "private, max-age=3600")
-		if cachedETag := r.Header.Get("If-None-Match"); cachedETag == etag {
-			w.WriteHeader(http.StatusNotModified)
-			return
-		}
-	}
 
 	w.Header().Set("Content-Type", contentType)
 	w.Header().Set("Accept-Ranges", "bytes")

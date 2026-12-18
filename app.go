@@ -13,11 +13,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 
 	"github.com/dhowden/tag"
@@ -139,9 +137,7 @@ func (a *App) releaseResources() {
 		// 1. 先断掉 WebView2 正在使用的音频/封面长连接并释放端口，
 		//    否则销毁窗口时 WebView2 会等待挂起请求结束，导致「卡死」。
 		whttp.Shutdown()
-		// 2. 停掉缩略图后台任务和可能残留的 ffmpeg 子进程。
-		stopThumbnailWorker()
-		// 3. 关闭歌词库（先取走引用再在锁外 Close，避免长时间持锁）。
+		// 2. 关闭歌词库
 		a.lyricDBMu.Lock()
 		db := a.lyricDB
 		a.lyricDB = nil
@@ -151,7 +147,7 @@ func (a *App) releaseResources() {
 				log.Printf("[退出] 关闭歌词库失败: %v", err)
 			}
 		}
-		// 4. 关闭 HTTP 客户端空闲连接。
+		// 3. 关闭 HTTP
 		if t, ok := a.httpClient.Transport.(*http.Transport); ok {
 			t.CloseIdleConnections()
 		}
@@ -286,7 +282,7 @@ func (a *App) SelectMusicFolder() string {
 	return dirPath
 }
 
-// MusicFile represents a music or video file
+// MusicFile represents a music file
 type MusicFile struct {
 	Name           string `json:"name"`
 	Path           string `json:"path"`
@@ -297,14 +293,11 @@ type MusicFile struct {
 	LyricPath      string `json:"lyricPath"`
 	BackgroundPath string `json:"backgroundPath"`
 	CoverPath      string `json:"coverPath"`
-	ThumbnailPath  string `json:"thumbnailPath"`
-	IsVideo        bool   `json:"isVideo"`
 }
 
-// MediaFilesResult holds the file list and the detected mode
+// MediaFilesResult holds the scanned music file list
 type MediaFilesResult struct {
-	Files       []MusicFile `json:"files"`
-	IsVideoMode bool        `json:"isVideoMode"`
+	Files []MusicFile `json:"files"`
 }
 
 // 包级复用，避免每次调用都分配 map / 多次遍历字符串。
@@ -313,10 +306,6 @@ var audioExts = map[string]bool{
 	".mp3": true, ".wav": true, ".flac": true,
 	".m4a": true, ".ogg": true, ".aac": true,
 	".wma": true, ".ape": true,
-}
-var videoExts = map[string]bool{
-	".mp4": true, ".mkv": true, ".avi": true,
-	".mov": true, ".wmv": true, ".webm": true,
 }
 var localImageExts = map[string]bool{
 	".jpg": true, ".jpeg": true, ".png": true, ".gif": true, ".webp": true, ".bmp": true,
@@ -458,15 +447,13 @@ func cachedMeta(key metaCacheKey) (mediaMeta, bool) {
 	return m, ok
 }
 
-// GetMediaFiles returns all media files and determines the playback mode
-// If video files > audio files -> Video Mode, otherwise -> Music Mode
+// GetMediaFiles returns all music files in the given directory
 func (a *App) GetMediaFiles(musicDir string) MediaFilesResult {
 	// 返回 [] 而不是 nil，JSON 里是 [] 而不是 null。
 	files := make([]MusicFile, 0)
-	var audioCount, videoCount int
 
 	if musicDir == "" {
-		return MediaFilesResult{Files: files, IsVideoMode: false}
+		return MediaFilesResult{Files: files}
 	}
 
 	scanMu.Lock()
@@ -483,7 +470,7 @@ func (a *App) GetMediaFiles(musicDir string) MediaFilesResult {
 
 	entries, err := os.ReadDir(musicDir)
 	if err != nil {
-		return MediaFilesResult{Files: files, IsVideoMode: false}
+		return MediaFilesResult{Files: files}
 	}
 
 	files = make([]MusicFile, 0, len(entries))
@@ -494,10 +481,9 @@ func (a *App) GetMediaFiles(musicDir string) MediaFilesResult {
 			continue
 		}
 		ext := strings.ToLower(filepath.Ext(entry.Name()))
-		isVideo := videoExts[ext]
 		isAudio := audioExts[ext]
 
-		if !isAudio && !isVideo {
+		if !isAudio {
 			continue
 		}
 
@@ -512,15 +498,11 @@ func (a *App) GetMediaFiles(musicDir string) MediaFilesResult {
 		fileBase := normalize(strings.TrimSuffix(fileName, filepath.Ext(fileName)))
 
 		// Lookup from pre-built maps
-		lyricPath := ""
+		lyricPath := lyricMap[fileBase]
 		backgroundPath := backgroundMap["_background_"]
 		coverPath := coverMap[fileBase]
 
-		if !isVideo {
-			lyricPath = lyricMap[fileBase]
-		}
-
-		// Read metadata from audio/video file；命中缓存则跳过磁盘 I/O。
+		// Read metadata from audio file
 		metaKey := metaCacheKey{path: filePath, size: size, modTime: info.ModTime().UnixNano()}
 		cached, hit := cachedMeta(metaKey)
 		var artist, title string
@@ -557,20 +539,7 @@ func (a *App) GetMediaFiles(musicDir string) MediaFilesResult {
 			coverPath = coverMap[normalize(title)]
 		}
 
-		quality := ""
-		if isVideo {
-			videoCount++
-			// Video quality could be inferred from resolution but we'll leave it empty
-		} else {
-			audioCount++
-			quality = inferQuality(ext, size)
-		}
-
-		// Get thumbnail for video files - async version, non-blocking
-		thumbnailPath := ""
-		if isVideo {
-			thumbnailPath = GetVideoThumbnailAsync(filePath)
-		}
+		quality := inferQuality(ext, size)
 
 		files = append(files, MusicFile{
 			Name:           fileName,
@@ -582,8 +551,6 @@ func (a *App) GetMediaFiles(musicDir string) MediaFilesResult {
 			LyricPath:      lyricPath,
 			BackgroundPath: backgroundPath,
 			CoverPath:      coverPath,
-			ThumbnailPath:  thumbnailPath,
-			IsVideo:        isVideo,
 		})
 	}
 
@@ -591,10 +558,7 @@ func (a *App) GetMediaFiles(musicDir string) MediaFilesResult {
 	metaCache = freshMeta
 	metaCacheMu.Unlock()
 
-	// Determine mode: Video Mode if video count > audio count
-	isVideoMode := videoCount > audioCount
-
-	return MediaFilesResult{Files: files, IsVideoMode: isVideoMode}
+	return MediaFilesResult{Files: files}
 }
 
 // LyricResult holds the lyric content and the path (if newly downloaded)
@@ -935,214 +899,26 @@ func formatSize(bytes int64) string {
 	return fmt.Sprintf("%dKB", bytes/KB)
 }
 
-// getThumbnailDir returns the thumbnail cache directory.
-// 目录只创建一次：原实现每次 GetVideoThumbnailAsync 都 MkdirAll，扫描视频时是纯浪费。
-var (
-	thumbnailDirOnce  sync.Once
-	thumbnailDirValue string
-)
+var exiting atomic.Bool
 
-func getThumbnailDir() string {
-	thumbnailDirOnce.Do(func() {
-		thumbnailDirValue = filepath.Join(getDataDir(), "thumbnails")
-		if err := os.MkdirAll(thumbnailDirValue, 0755); err != nil {
-			log.Printf("[Thumbnail] 创建缩略图目录失败: %v", err)
-		}
-	})
-	return thumbnailDirValue
-}
-
-var (
-	thumbnailQueue    chan thumbnailTask
-	thumbnailQuit     chan struct{}
-	thumbnailStartOne sync.Once
-	thumbnailStopOne  sync.Once
-	exiting           atomic.Bool
-)
-
-type thumbnailTask struct {
-	videoPath     string
-	thumbnailPath string
-}
-
-// startThumbnailWorker 启动唯一的后台 worker（channel 驱动，不再忙等轮询）。
-func startThumbnailWorker() {
-	thumbnailStartOne.Do(func() {
-		thumbnailQueue = make(chan thumbnailTask, 128)
-		thumbnailQuit = make(chan struct{})
-		go func() {
-			for {
-				select {
-				case <-thumbnailQuit:
-					log.Printf("[Thumbnail] 后台任务已停止")
-					return
-				case task := <-thumbnailQueue:
-					log.Printf("[Thumbnail] 后台生成封面: %s", task.videoPath)
-					if err := generateVideoThumbnail(task.videoPath, task.thumbnailPath); err != nil {
-						log.Printf("[Thumbnail] 后台生成封面失败: %v", err)
-					} else {
-						log.Printf("[Thumbnail] 后台封面已生成: %s", task.thumbnailPath)
-					}
-				}
-			}
-		}()
-	})
-}
-
-// stopThumbnailWorker 通知后台 worker 退出，非阻塞。
-func stopThumbnailWorker() {
-	if thumbnailQuit != nil {
-		thumbnailStopOne.Do(func() { close(thumbnailQuit) })
-	}
-}
-
-// enqueueThumbnail 投递任务；队列满或已退出时直接丢弃，绝不阻塞调用方。
-func enqueueThumbnail(task thumbnailTask) bool {
-	startThumbnailWorker()
-	select {
-	case <-thumbnailQuit:
-		return false
-	case thumbnailQueue <- task:
-		return true
-	default:
-		log.Printf("[Thumbnail] 队列已满，跳过: %s", task.videoPath)
-		return false
-	}
-}
-
-// GetVideoThumbnailAsync checks cache and returns immediately, queues thumbnail for background generation
-func GetVideoThumbnailAsync(videoPath string) string {
-	if videoPath == "" {
-		return ""
-	}
-
-	thumbDir := getThumbnailDir()
-
-	videoBase := strings.TrimSuffix(filepath.Base(videoPath), filepath.Ext(videoPath))
-	// 去掉文件名末尾的 . (filepath.Ext 对 "xxx." 返回 ".")
-	videoBase = strings.TrimRight(videoBase, ".")
-	thumbnailName := videoBase + "_thumb.jpg"
-	thumbnailPath := filepath.Join(thumbDir, thumbnailName)
-
-	// Check if thumbnail already exists - if so, return immediately
-	if _, err := os.Stat(thumbnailPath); err == nil {
-		return thumbnailPath
-	}
-
-	// 投递后台任务（非阻塞，队列满或已退出时跳过）
-	enqueueThumbnail(thumbnailTask{videoPath: videoPath, thumbnailPath: thumbnailPath})
-
-	return ""
-}
-
-// GetVideoThumbnail generates or retrieves a cached thumbnail for a video file
-// This is blocking - waits for thumbnail generation if not cached
-func GetVideoThumbnail(videoPath string) string {
-	if videoPath == "" {
-		return ""
-	}
-
-	thumbDir := getThumbnailDir()
-
-	videoBase := strings.TrimSuffix(filepath.Base(videoPath), filepath.Ext(videoPath))
-	// 去掉文件名末尾的 . (filepath.Ext 对 "xxx." 返回 ".")
-	videoBase = strings.TrimRight(videoBase, ".")
-	thumbnailName := videoBase + "_thumb.jpg"
-	thumbnailPath := filepath.Join(thumbDir, thumbnailName)
-
-	// Check if thumbnail already exists
-	if _, err := os.Stat(thumbnailPath); err == nil {
-		return thumbnailPath
-	}
-
-	// Generate thumbnail using ffmpeg
-	log.Printf("[Thumbnail] 正在生成封面: %s", videoPath)
-	err := generateVideoThumbnail(videoPath, thumbnailPath)
-	if err != nil {
-		log.Printf("[Thumbnail] 生成封面失败: %v", err)
-		return ""
-	}
-
-	log.Printf("[Thumbnail] 封面已生成: %s", thumbnailPath)
-	return thumbnailPath
-}
-
-const thumbnailTimeout = 20 * time.Second
-
-// generateVideoThumbnail uses ffmpeg to extract the first frame of the video.
-// -ss before -i seeks before input (fast); -2 keeps dimensions divisible by 2.
-func generateVideoThumbnail(videoPath string, outputPath string) error {
-	args := []string{
-		"-y",
-		"-ss", "00:00:00",
-		"-i", videoPath,
-		"-vframes", "1",
-		"-q:v", "2",
-		"-vf", "scale='min(1920,iw)':-2",
-		outputPath,
-	}
-	return runCommandWithTimeout(args, thumbnailTimeout)
-}
-
-// runCommandWithTimeout 执行 ffmpeg 并限制最长耗时，避免损坏的视频把后台 worker 永久卡住。
-// 不修改传入的切片，避免调用方复用参数时出现副作用。
-func runCommandWithTimeout(args []string, timeout time.Duration) error {
-	exe, err := exec.LookPath("ffmpeg")
-	if err != nil {
-		// Windows 下 PATHEXT 未覆盖时补一次显式查找
-		for _, dir := range filepath.SplitList(os.Getenv("PATH")) {
-			p := filepath.Join(dir, "ffmpeg.exe")
-			if _, statErr := os.Stat(p); statErr == nil {
-				exe = p
-				err = nil
-				break
-			}
-		}
-		if err != nil {
-			return fmt.Errorf("未找到 ffmpeg，请确认已加入 PATH: %w", err)
-		}
-	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
-	defer cancel()
-
-	// 用 exec.Command 直接调用，不经过 shell，避免文件名中的特殊字符被解释。
-	execCmd := exec.CommandContext(ctx, exe, args...)
-	if runtime.GOOS == "windows" {
-		execCmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
-	}
-	output, err := execCmd.CombinedOutput()
-	if err != nil {
-		if ctx.Err() != nil {
-			log.Printf("[Thumbnail] ffmpeg 超时(%s): %v", timeout, args)
-			return ctx.Err()
-		}
-		log.Printf("[Thumbnail] ffmpeg 执行失败: %v, output: %s", err, string(output))
-		return err
-	}
-	return nil
-}
-
-// ClearThumbnails 清空缓存：缩略图、主题背景图与设置文件一并删除。
+// ClearThumbnails 清空缓存：主题背景图、设置文件，以及历史缩略图残留。
 func (a *App) ClearThumbnails() error {
 	clearThemeFiles()
-	thumbDir := getThumbnailDir()
+	// 缩略图目录不再生成；若有历史残留则一并清掉。
+	thumbDir := filepath.Join(getDataDir(), "thumbnails")
 	entries, err := os.ReadDir(thumbDir)
 	if err != nil {
-		// Directory doesn't exist, nothing to clear
 		return nil
 	}
 	for _, entry := range entries {
 		if entry.IsDir() {
 			continue
 		}
-		filePath := filepath.Join(thumbDir, entry.Name())
-		if err := os.Remove(filePath); err != nil {
+		if err := os.Remove(filepath.Join(thumbDir, entry.Name())); err != nil {
 			log.Printf("[ClearThumbnails] 删除缩略图失败: %v", err)
 			return err
 		}
 	}
-	log.Printf("[ClearThumbnails] 缩略图缓存已清理")
 	return nil
 }
 
