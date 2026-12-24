@@ -12,3 +12,5 @@ frontend/dist
 /frontend/wailsjs/
 # wails3 每次 build 都会用 `wails3 generate bindings -clean=true` 重新生成
 /frontend/bindings
+
+/target/

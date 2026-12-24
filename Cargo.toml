@@ -1,0 +1,32 @@
+[package]
+name = "my-music-gpui"
+version = "0.1.0"
+edition = "2024"
+description = "我的音乐盒 · Rust + GPUI Kit"
+
+[dependencies]
+anyhow = "1"
+encoding_rs = "0.8"
+fastrand = "2"
+gpui-kit = "=1.0.0"
+lofty = "0.22.4"
+raw-window-handle = "0.6"
+reqwest = { version = "0.13", default-features = false, features = ["blocking", "json", "query", "native-tls"] }
+rfd = "0.18"
+rodio = { version = "0.21.1", features = ["symphonia-all"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
+rustfft = "6.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+windows-sys = { version = "0.61", features = ["Win32_UI_WindowsAndMessaging", "Win32_UI_Controls_Dialogs", "Win32_Foundation", "Win32_System_Threading", "Win32_Security"] }
+
+[build-dependencies]
+embed-resource = "3"
+
+[profile.dev]
+debug = 0
+
+[profile.release]
+strip = true
+panic = "abort"

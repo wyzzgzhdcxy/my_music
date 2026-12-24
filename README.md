@@ -1,6 +1,32 @@
 # 我的音乐盒
 
-一款简洁优雅的本地音乐播放器，基于 [Wails](https://wails.io/)（Go + Vue.js）开发的桌面应用。
+仓库提供两个桌面版本。Windows 本地构建默认生成 **Rust + GPUI Kit** 版，原有 [Wails](https://wails.io/)（Go + Vue.js）版保留独立构建入口。
+
+## Rust + GPUI 版（Windows）
+
+安装稳定版 Rust（MSVC 工具链）、Visual Studio C++ 生成工具和 Windows SDK。部署脚本使用 PowerShell 7。
+
+```powershell
+cargo run --locked
+cargo run --locked -- "D:\Music"     # 也可在启动时指定曲库
+cargo test --locked
+cargo test --locked -- --include-ignored  # 另测 FFmpeg 和联网搜索
+pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/build-local.ps1
+```
+
+- 本地产物为 `build\bin\我的音乐盒-GPUI.exe`。默认部署到环境变量 `app_output_dir` 指定的目录，未设置时使用 `D:\app_mgr\my`。可传 `-NoDeploy`、`-DeployDir` 或 `-DryRun`。
+- 首次启动选择音乐目录，扫描当前层的歌曲。支持列表搜索、顺序播放、单曲循环和随机播放。按空格播放或暂停，左右键跳转 10 秒，M 键静音。可拖动进度条和音量条，点击带时间戳的歌词定位。
+- 原生解码常见的 MP3、FLAC、WAV、M4A、AAC、Ogg Vorbis 等音频。WMA、APE 等无法直接解码的文件需要 PATH 中的 `ffmpeg.exe`，会先转成临时 WAV，首次播放需等待转换完成。
+- 封面放在曲库的 `cover` 目录，歌词放在 `lyrics` 目录或与音频同目录。支持内嵌封面、歌词和 GBK/UTF-8/UTF-16（带 BOM）歌词文件。设置菜单提供七种颜色、背景图、主题导入导出、置顶、小屏和迷你模式。导出时选择父目录，导入时选择导出文件夹中的 `theme.json`。
+- **联网匹配默认关闭**。开启后仅在缺少封面或歌词时，向网易云音乐或 LRCLIB 查询曲名、歌手和时长。播放列表的“搜网络”按钮可单独查询曲目信息，点击结果打开官方页面。音频播放仅使用本地文件。
+- 播放进度、目录、音量、模式、窗口及主题保存在 `%LOCALAPPDATA%\my_music\gpui\state.json`。启动时恢复进度并暂停。首次启动读取旧版主题，兼容旧版封面、歌词目录和 `D:\myData\lyrics.db`。旧版 WebView 的 IndexedDB 播放记录不迁移。清空缓存仅处理 GPUI 版的联网封面与歌词，并关闭联网匹配。
+- `src/main.rs` 初始化窗口，`src/app.rs` 管理状态、后台任务和播放生命周期。`core` 负责配置、歌词时间轴和 Windows 接口，`services` 负责曲库、音频、FFT 频谱与网络查询，`pages` 和 `ui` 负责页面和共用控件。
+
+---
+
+## Wails 版
+
+下方截图、功能和安装说明对应原有 Wails 版。
 
 ![主界面](doc/软件界面-主界面.png)
 
@@ -136,7 +162,7 @@ wails3 dev
 
 # 构建发布版本（会自动生成 TS 绑定并构建前端）
 wails3 build
-# 或使用脚本: .\scripts\build-local.ps1
+# 或使用脚本: .\scripts\build-local.ps1 -Wails
 # 部署目录由环境变量 app_output_dir 决定（优先级 -DeployDir > 环境变量 > 兜底），
 # 用 -DeployDir <目录> 覆盖，-NoDeploy 跳过部署
 ```
