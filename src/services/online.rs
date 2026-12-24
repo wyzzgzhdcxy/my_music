@@ -1,10 +1,13 @@
 //! 曲目信息、封面和 LRC 文本。音频只从用户选择的本地目录读取。
-use super::library::{Track, key, picture};
+use super::{
+    cover,
+    library::{Track, key},
+};
 use crate::core::config::{home, write_file};
 use anyhow::{Context, Result, ensure};
 use reqwest::blocking::{Client, Response};
 use serde::Deserialize;
-use std::{io::Read, path::PathBuf, time::Duration};
+use std::{io::Read, sync::Arc, time::Duration};
 
 #[derive(Deserialize)]
 pub struct Label {
@@ -79,7 +82,7 @@ fn matched_song(track: &Track) -> Result<Song> {
         .context("没有匹配的曲目")
 }
 
-fn cover(track: &Track, song: &Song) -> Result<PathBuf> {
+fn cover(track: &Track, song: &Song) -> Result<Arc<gpui_kit::Image>> {
     let client = client()?;
     let res = client
         .get("https://music.163.com/api/song/detail/")
@@ -100,10 +103,9 @@ fn cover(track: &Track, song: &Song) -> Result<PathBuf> {
         "未知图片地址"
     );
     let buf = bytes(client.get(url).send()?, 10 << 20)?;
-    ensure!(picture(buf.clone()).is_some(), "封面格式无效");
+
     let path = home().join("cover").join(format!("{}.jpg", track.name));
-    write_file(&path, &buf)?;
-    Ok(path)
+    cover::download(&path, buf)
 }
 
 fn synced_text(response: Response, pointer: &str) -> Result<String> {
@@ -163,8 +165,6 @@ pub fn supplement(track: &Track, need_cover: bool, need_text: bool) -> super::li
     }
     let image = if need_cover {
         song.and_then(|s| cover(track, &s).ok())
-            .and_then(|path| std::fs::read(path).ok())
-            .and_then(picture)
     } else {
         None
     };

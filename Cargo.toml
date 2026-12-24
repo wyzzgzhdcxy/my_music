@@ -9,6 +9,7 @@ anyhow = "1"
 encoding_rs = "0.8"
 fastrand = "2"
 gpui-kit = "=1.0.0"
+image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "webp", "gif", "bmp"] }
 lofty = "0.22.4"
 raw-window-handle = "0.6"
 reqwest = { version = "0.13", default-features = false, features = ["blocking", "json", "query", "native-tls"] }
@@ -23,6 +24,7 @@ windows-sys = { version = "0.61", features = ["Win32_UI_WindowsAndMessaging", "W
 
 [build-dependencies]
 embed-resource = "3"
+image = { version = "0.25.10", default-features = false, features = ["jpeg"] }
 
 [profile.dev]
 debug = 0

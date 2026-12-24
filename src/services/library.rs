@@ -1,3 +1,4 @@
+use super::cover;
 use crate::core::{
     config::{home, legacy, write_file},
     lyrics::Lyrics,
@@ -307,19 +308,6 @@ pub struct Details {
     pub lyrics: Lyrics,
     pub cover: Option<Arc<gpui_kit::Image>>,
 }
-pub fn picture(bytes: Vec<u8>) -> Option<Arc<gpui_kit::Image>> {
-    use gpui_kit::ImageFormat::*;
-    let format = match bytes.as_slice() {
-        [0xff, 0xd8, ..] => Jpeg,
-        [137, 80, 78, 71, ..] => Png,
-        [71, 73, 70, ..] => Gif,
-        [66, 77, ..] => Bmp,
-        _ if bytes.get(8..12) == Some(b"WEBP") => Webp,
-        _ => return None,
-    };
-    Some(Arc::new(gpui_kit::Image::from_bytes(format, bytes)))
-}
-
 pub fn details(track: &Track) -> Details {
     let mut text = track
         .lyric
@@ -343,9 +331,8 @@ pub fn details(track: &Track) -> Details {
     let mut cover = track
         .cover
         .as_ref()
-        .and_then(|p| fs::read(p).ok())
-        .or_else(|| fs::read(home().join("cover").join(format!("{}.jpg", track.name))).ok())
-        .and_then(picture);
+        .and_then(|p| cover::local(p))
+        .or_else(|| cover::local(&home().join("cover").join(format!("{}.jpg", track.name))));
     if ((track.meta.lyrics && text.is_none()) || (track.meta.picture && cover.is_none()))
         && let Ok(file) = read_from_path(&track.path)
     {
@@ -357,7 +344,7 @@ pub fn details(track: &Track) -> Details {
                 cover = tag
                     .pictures()
                     .first()
-                    .and_then(|p| picture(p.data().to_vec()))
+                    .and_then(|p| cover::embedded(p.data().to_vec()))
             }
         }
     }

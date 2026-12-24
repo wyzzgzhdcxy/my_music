@@ -103,7 +103,7 @@ impl AppView {
             )),
             fallback: Arc::new(Image::from_bytes(
                 ImageFormat::Jpeg,
-                include_bytes!("../frontend/public/default_cover.jpeg").to_vec(),
+                include_bytes!(concat!(env!("OUT_DIR"), "/default_cover.jpeg")).to_vec(),
             )),
             view: View::Full,
             menu: false,
