@@ -1,5 +1,5 @@
 use crate::core::{
-    config::{home, legacy},
+    config::{home, legacy, write_file},
     lyrics::Lyrics,
 };
 use anyhow::{Context, Result};
@@ -48,7 +48,7 @@ fn stem(path: &Path) -> String {
         .into_owned()
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct Metadata {
     pub artist: String,
     pub title: String,
@@ -72,24 +72,30 @@ impl Metadata {
                 .any(|tag| tag.get_string(&ItemKey::Lyrics).is_some());
             data.picture = file.tags().iter().any(|tag| !tag.pictures().is_empty());
         }
+        data.with_filename(path)
+    }
+    fn with_filename(mut self, path: &Path) -> Self {
         let name = stem(path);
         if let Some((artist, title)) = [" - ", " — ", " – ", "—", "–", "-"]
             .iter()
             .find_map(|sep| name.split_once(sep))
         {
-            if data.artist.is_empty() {
-                data.artist = artist.trim().to_string()
+            if self.artist.is_empty() {
+                self.artist = artist.trim().to_string()
             }
-            if data.title.is_empty() {
-                data.title = title.trim().to_string()
+            if self.title.is_empty() {
+                self.title = title.trim().to_string()
             }
         }
-        if data.title.is_empty() {
-            data.title = name;
+        if self.title.is_empty() {
+            self.title = name;
         }
-        data
+        self
     }
 }
+
+type Fingerprint = (u64, Option<SystemTime>);
+type Cache = HashMap<PathBuf, (Fingerprint, Metadata)>;
 
 #[derive(Clone)]
 pub struct Track {
@@ -101,13 +107,87 @@ pub struct Track {
     pub size: String,
     pub lyric: Option<PathBuf>,
     pub cover: Option<PathBuf>,
-    fingerprint: (u64, Option<SystemTime>),
+    fingerprint: Fingerprint,
+    pub pending: bool,
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct Library {
     pub tracks: Vec<Track>,
     pub background: Option<PathBuf>,
+}
+
+impl Library {
+    /// 只用已保存的路径构造首帧，磁盘检查由解码和目录扫描在后台完成。
+    pub fn resume(folder: &Path, path: &Path, seconds: f32) -> Option<Self> {
+        if path.parent() != Some(folder) || !FORMATS.contains(&extension(path).as_str()) {
+            return None;
+        }
+        let mut track = Track::new(path.to_owned(), (0, None), None, &Sidecars::default());
+        track.meta.seconds = seconds;
+        track.size.clear();
+        Some(Self {
+            tracks: vec![track],
+            background: None,
+        })
+    }
+}
+
+#[derive(Default)]
+struct Sidecars {
+    covers: HashMap<String, PathBuf>,
+    lyrics: HashMap<String, PathBuf>,
+}
+
+impl Track {
+    fn new(
+        path: PathBuf,
+        fingerprint: Fingerprint,
+        metadata: Option<Metadata>,
+        files: &Sidecars,
+    ) -> Self {
+        let name = stem(&path);
+        let pending = metadata.is_none();
+        let meta = metadata.unwrap_or_else(|| Metadata::default().with_filename(&path));
+        let keys = [
+            key(&name),
+            key(&format!("{}{}", meta.artist, meta.title)),
+            key(&meta.title),
+        ];
+        let matched =
+            |map: &HashMap<String, PathBuf>| keys.iter().find_map(|k| map.get(k).cloned());
+        let mb = fingerprint.0 as f64 / 1048576.;
+        let quality = if matches!(
+            extension(&path).as_str(),
+            "flac" | "ape" | "wav" | "alac" | "aiff"
+        ) {
+            "无损"
+        } else if mb < 6. {
+            "流畅"
+        } else if mb < 25. {
+            "高清"
+        } else {
+            "超清"
+        };
+        Track {
+            path,
+            name,
+            meta,
+            quality,
+            size: format!("{mb:.1} MB"),
+            search: keys.join(" "),
+            lyric: matched(&files.lyrics),
+            cover: matched(&files.covers),
+            fingerprint,
+            pending,
+        }
+    }
+    fn hydrate(&mut self, files: &Sidecars) {
+        if self.pending {
+            let meta = Metadata::read(&self.path);
+            *self = Self::new(self.path.clone(), self.fingerprint, Some(meta), files);
+        }
+    }
 }
 
 fn index(dir: &Path, exts: &[&str], out: &mut HashMap<String, PathBuf>) {
@@ -119,30 +199,66 @@ fn index(dir: &Path, exts: &[&str], out: &mut HashMap<String, PathBuf>) {
     }
 }
 
-pub fn scan(folder: &Path, old: &Library) -> Result<Library> {
-    scan_with(folder, old, &legacy(), &home())
+pub struct Scan {
+    pub library: Arc<Library>,
+    files: Sidecars,
+    cache_path: PathBuf,
+    dirty: bool,
 }
 
-fn scan_with(folder: &Path, old: &Library, shared: &Path, own: &Path) -> Result<Library> {
-    let mut covers = HashMap::new();
-    let mut lyrics = HashMap::new();
+impl Scan {
+    /// 先交付可选曲的列表，剩下的文件只读取新增或变更的标签。
+    pub fn finish(mut self, active: impl Fn() -> bool) -> Option<Arc<Library>> {
+        if !self.dirty || !active() {
+            return None;
+        }
+        let pending = self.library.tracks.iter().any(|t| t.pending);
+        if pending {
+            for track in &mut Arc::make_mut(&mut self.library).tracks {
+                if !active() {
+                    return None;
+                }
+                track.hydrate(&self.files);
+            }
+        }
+        let entries = self
+            .library
+            .tracks
+            .iter()
+            .map(|t| (&t.path, (t.fingerprint, &t.meta)))
+            .collect::<HashMap<_, _>>();
+        if let Ok(data) = serde_json::to_vec(&entries)
+            && active()
+        {
+            let _ = write_file(&self.cache_path, &data);
+        }
+        pending.then_some(self.library)
+    }
+}
+
+pub fn scan(folder: &Path, current: Option<&Path>) -> Result<Scan> {
+    scan_with(folder, current, &legacy(), &home())
+}
+
+fn scan_with(folder: &Path, current: Option<&Path>, shared: &Path, own: &Path) -> Result<Scan> {
+    let cache_path = own.join("metadata.json");
+    let mut cache: Cache = fs::read(&cache_path)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default();
+    let mut files = Sidecars::default();
     // 后索引的文件优先，音乐目录内的配套文件优先于共享缓存。
     for base in [own, shared, folder] {
-        index(&base.join("cover"), PICTURES, &mut covers);
-        index(&base.join("lyrics"), &["lrc"], &mut lyrics);
+        index(&base.join("cover"), PICTURES, &mut files.covers);
+        index(&base.join("lyrics"), &["lrc"], &mut files.lyrics);
     }
-    index(folder, &["lrc"], &mut lyrics);
-    let background = covers.remove("background");
-    let previous = old
-        .tracks
-        .iter()
-        .map(|t| (&t.path, t))
-        .collect::<HashMap<_, _>>();
+    index(folder, &["lrc"], &mut files.lyrics);
+    let background = files.covers.remove("background");
     let mut tracks = Vec::new();
+    let mut dirty = false;
     for entry in fs::read_dir(folder).context("无法打开音乐目录")?.flatten() {
         let path = entry.path();
-        let ext = extension(&path);
-        if !FORMATS.contains(&ext.as_str()) {
+        if !FORMATS.contains(&extension(&path).as_str()) {
             continue;
         }
         let Ok(info) = entry.metadata() else { continue };
@@ -150,48 +266,28 @@ fn scan_with(folder: &Path, old: &Library, shared: &Path, own: &Path) -> Result<
             continue;
         }
         let fingerprint = (info.len(), info.modified().ok());
-        let meta = previous
-            .get(&path)
-            .filter(|t| t.fingerprint == fingerprint)
-            .map(|t| t.meta.clone())
-            .unwrap_or_else(|| Metadata::read(&path));
-        let name = stem(&path);
-        let keys = [
-            key(&name),
-            key(&format!("{}{}", meta.artist, meta.title)),
-            key(&meta.title),
-        ];
-        let matched =
-            |map: &HashMap<String, PathBuf>| keys.iter().find_map(|k| map.get(k).cloned());
-        let cover = matched(&covers);
-        let lyric = matched(&lyrics);
-        let search = keys.join(" ");
-        let mb = info.len() as f64 / 1048576.;
-        let quality = if matches!(ext.as_str(), "flac" | "ape" | "wav" | "alac" | "aiff") {
-            "无损"
-        } else if mb < 6. {
-            "流畅"
-        } else if mb < 25. {
-            "高清"
-        } else {
-            "超清"
-        };
-        tracks.push(Track {
-            path,
-            name,
-            meta,
-            quality,
-            size: format!("{mb:.1} MB"),
-            search,
-            lyric,
-            cover,
-            fingerprint,
-        });
+        let meta = cache
+            .remove(&path)
+            .filter(|(saved, _)| fingerprint.1.is_some() && *saved == fingerprint)
+            .map(|(_, data)| data);
+        dirty |= meta.is_none();
+        tracks.push(Track::new(path, fingerprint, meta, &files));
     }
     tracks.sort_by_cached_key(|t| t.path.to_string_lossy().to_lowercase());
-    Ok(Library { tracks, background })
+    if !tracks.is_empty() {
+        let i = tracks
+            .iter()
+            .position(|t| Some(t.path.as_path()) == current)
+            .unwrap_or(0);
+        tracks[i].hydrate(&files);
+    }
+    Ok(Scan {
+        library: Arc::new(Library { tracks, background }),
+        files,
+        cache_path,
+        dirty: dirty || !cache.is_empty(),
+    })
 }
-
 fn cached(db: &Path, path: &Path) -> Option<String> {
     let conn = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
     let keys = [
@@ -275,6 +371,50 @@ pub fn details(track: &Track) -> Details {
 mod tests {
     use super::*;
     #[test]
+    fn initial_view_needs_no_disk_scan_and_rejects_other_folders() {
+        let dir = Path::new("D:/missing");
+        let p = dir.join("Artist - Title.mp3");
+        let lib = Library::resume(dir, &p, 240.).unwrap();
+        assert_eq!(lib.tracks[0].name, "Artist - Title");
+        assert_eq!(lib.tracks[0].meta.seconds, 240.);
+        assert!(Library::resume(Path::new("E:/other"), &p, 0.).is_none());
+        assert!(Library::resume(dir, &dir.join("file.txt"), 0.).is_none());
+    }
+    #[test]
+    fn priority_track_then_cached_incremental_scan() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let a = root.join("a.wav");
+        let b = root.join("b.wav");
+        fs::write(&a, []).unwrap();
+        fs::write(&b, []).unwrap();
+        let scan = || scan_with(root, Some(&b), root, &root.join("cache")).unwrap();
+        assert!(scan().finish(|| false).is_none());
+        assert!(!root.join("cache/metadata.json").exists());
+        let first = scan();
+        assert!(first.library.tracks[0].pending);
+        assert!(!first.library.tracks[1].pending);
+        assert!(
+            first
+                .finish(|| true)
+                .unwrap()
+                .tracks
+                .iter()
+                .all(|t| !t.pending)
+        );
+        let warm = scan();
+        assert!(!warm.dirty);
+        assert!(warm.library.tracks.iter().all(|t| !t.pending));
+        fs::write(&a, [1]).unwrap();
+        assert!(scan().library.tracks[0].pending);
+        fs::write(root.join("cache/metadata.json"), b"invalid").unwrap();
+        assert!(scan().library.tracks[0].pending);
+        fs::remove_file(&b).unwrap();
+        let refreshed = scan();
+        assert_eq!(refreshed.library.tracks.len(), 1);
+        assert!(!refreshed.library.tracks[0].pending);
+    }
+    #[test]
     fn scan_order_and_local_precedence() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
@@ -292,7 +432,9 @@ mod tests {
         ] {
             fs::write(root.join(name), []).unwrap();
         }
-        let lib = scan_with(root, &Library::default(), &root.join("legacy"), root).unwrap();
+        let lib = scan_with(root, None, &root.join("legacy"), root)
+            .unwrap()
+            .library;
         assert_eq!(lib.tracks.len(), 2);
         let t = &lib.tracks[0];
         assert_eq!(t.meta.artist, "A");

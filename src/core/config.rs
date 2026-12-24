@@ -167,6 +167,9 @@ pub struct State {
     pub folder: Option<PathBuf>,
     pub track: Option<PathBuf>,
     pub position: f32,
+    pub duration: f32,
+    /// 旧版没有记录播放开关，升级后在有进度时续播。
+    pub was_playing: Option<bool>,
     pub volume: f32,
     pub muted: bool,
     pub mode: Mode,
@@ -181,6 +184,8 @@ impl Default for State {
             folder: None,
             track: None,
             position: 0.,
+            duration: 0.,
+            was_playing: None,
             volume: 1.,
             muted: false,
             mode: Mode::Sequence,
@@ -192,6 +197,10 @@ impl Default for State {
     }
 }
 impl State {
+    pub fn resume_playback(&self) -> bool {
+        self.was_playing.unwrap_or(self.position > 0.)
+    }
+
     pub fn load() -> Self {
         let mut state: Self = fs::read(home().join("state.json"))
             .ok()
@@ -201,6 +210,7 @@ impl State {
                 ..Self::default()
             });
         state.position = state.position.clamp(0., 864000.);
+        state.duration = state.duration.clamp(0., 864000.);
         state.volume = state.volume.clamp(0., 1.);
         state
     }
@@ -215,6 +225,15 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn resume_respects_pause_and_old_settings() {
+        let mut s: State = serde_json::from_str(r#"{"position":189.3}"#).unwrap();
+        assert!(s.resume_playback());
+        s.was_playing = Some(false);
+        let restored: State = serde_json::from_slice(&serde_json::to_vec(&s).unwrap()).unwrap();
+        assert!(!restored.resume_playback());
+        assert!(!State::default().resume_playback());
+    }
     #[test]
     fn order() {
         assert_eq!(Mode::Sequence.advance(0, 3, true, false), 2);

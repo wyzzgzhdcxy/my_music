@@ -19,7 +19,8 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/build-local.ps1
 - 原生解码常见的 MP3、FLAC、WAV、M4A、AAC、Ogg Vorbis 等音频。WMA、APE 等无法直接解码的文件需要 PATH 中的 `ffmpeg.exe`，会先转成临时 WAV，首次播放需等待转换完成。
 - 封面放在曲库的 `cover` 目录，歌词放在 `lyrics` 目录或与音频同目录。支持内嵌封面、歌词和 GBK/UTF-8/UTF-16（带 BOM）歌词文件。设置菜单提供七种颜色、背景图、主题导入导出、置顶、小屏和迷你模式。导出时选择父目录，导入时选择导出文件夹中的 `theme.json`。
 - **联网匹配默认关闭**。开启后仅在缺少封面或歌词时，向网易云音乐或 LRCLIB 查询曲名、歌手和时长。播放列表的“搜网络”按钮可单独查询曲目信息，点击结果打开官方页面。音频播放仅使用本地文件。
-- 播放进度、目录、音量、模式、窗口及主题保存在 `%LOCALAPPDATA%\my_music\gpui\state.json`。启动时恢复进度并暂停。首次启动读取旧版主题，兼容旧版封面、歌词目录和 `D:\myData\lyrics.db`。旧版 WebView 的 IndexedDB 播放记录不迁移。清空缓存仅处理 GPUI 版的联网封面与歌词，并关闭联网匹配。
+- 播放进度、目录、音量、模式、窗口及主题保存在 `%LOCALAPPDATA%\my_music\gpui\state.json`。启动时直接进入上次的播放页，播放中关闭会自动续播，暂停后关闭仍保持暂停。旧版未记录暂停状态，首次升级时若有播放进度则自动续播。首次启动读取旧版主题，兼容旧版封面、歌词目录和 `D:\myData\lyrics.db`。旧版 WebView 的 IndexedDB 播放记录不迁移。清空缓存仅处理 GPUI 版的联网封面与歌词，并关闭联网匹配。
+- 目录扫描和标签读取在后台进行。曲库标签缓存在同目录的 `metadata.json` 中，按文件路径、大小和修改时间判断是否需要重读。切换歌曲或背景时释放旧图的解码缓存。
 - `src/main.rs` 初始化窗口，`src/app.rs` 管理状态、后台任务和播放生命周期。`core` 负责配置、歌词时间轴和 Windows 接口，`services` 负责曲库、音频、FFT 频谱与网络查询，`pages` 和 `ui` 负责页面和共用控件。
 
 ---

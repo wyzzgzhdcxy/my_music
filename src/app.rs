@@ -53,6 +53,7 @@ pub struct AppView {
     pub duration: f32,
     pub lyrics: Lyrics,
     pub cover: Option<Arc<Image>>,
+    pub displayed_bg: Option<PathBuf>,
     pub icon: Arc<Image>,
     pub fallback: Arc<Image>,
     pub view: View,
@@ -69,7 +70,8 @@ pub struct AppView {
     pub preview: Option<f32>,
     pub scanning: bool,
     pub confirm_clear: bool,
-    scan_id: u64,
+    // 工作线程只持有弱引用，切换目录或退出后停止读取上一轮标签。
+    scan_token: Arc<()>,
     song_id: u64,
     load_id: u64,
     seek_id: u64,
@@ -94,6 +96,7 @@ impl AppView {
             duration: 0.,
             lyrics: Default::default(),
             cover: None,
+            displayed_bg: None,
             icon: Arc::new(Image::from_bytes(
                 ImageFormat::Png,
                 include_bytes!("../frontend/public/icon.png").to_vec(),
@@ -116,7 +119,7 @@ impl AppView {
             preview: None,
             scanning: false,
             confirm_clear: false,
-            scan_id: 0,
+            scan_token: Arc::new(()),
             song_id: 0,
             load_id: 0,
             seek_id: 0,
@@ -165,6 +168,19 @@ impl AppView {
         })
         .detach();
         if let Some(folder) = app.state.folder.clone() {
+            if let Some(path) = &app.state.track
+                && let Some(lib) = Library::resume(&folder, path, app.state.duration)
+            {
+                app.library = Arc::new(lib);
+                app.duration = app.state.duration;
+                app.filter(cx);
+                if app.state.resume_playback() {
+                    app.toggle(cx);
+                }
+            } else {
+                app.state.position = 0.;
+                app.state.track = None;
+            }
             app.scan(folder, cx)
         }
         app
@@ -175,6 +191,8 @@ impl AppView {
     }
     pub fn save(&mut self) {
         self.last_save = Instant::now();
+        self.state.duration = self.duration;
+        self.state.was_playing = Some(self.playing);
         if self.state != self.saved {
             match self.state.save() {
                 Ok(()) => self.saved = self.state.clone(),
@@ -220,6 +238,9 @@ impl AppView {
         self.request_id += 1;
         self.searching = false;
         self.results = None;
+        self.filter_tracks(cx);
+    }
+    fn filter_tracks(&mut self, cx: &App) {
         let q = library::key(self.search.read(cx).value().as_ref());
         self.filtered = Arc::new(
             self.library
@@ -247,32 +268,60 @@ impl AppView {
     }
 
     pub fn scan(&mut self, folder: PathBuf, cx: &mut Context<Self>) {
-        self.scan_id += 1;
-        let id = self.scan_id;
+        self.scan_token = Arc::new(());
+        let token = Arc::downgrade(&self.scan_token);
         self.scanning = true;
-        let old = self.library.clone();
+        let current = self.state.track.clone();
         let path = folder.clone();
         self.background(
             cx,
-            move || library::scan(&path, &old),
+            move || library::scan(&path, current.as_deref()),
             move |this, result, cx| {
-                if id != this.scan_id {
+                if token.upgrade().is_none() {
                     return;
                 }
                 this.scanning = false;
-                let lib = match result {
-                    Ok(lib) => lib,
+                let scan = match result {
+                    Ok(scan) => scan,
                     Err(e) => {
+                        if this.library.tracks.len() == 1 && this.library.tracks[0].pending {
+                            this.stop();
+                            this.library = Arc::default();
+                            this.filter(cx);
+                        }
                         this.notify(format!("{e:#}"));
                         return;
                     }
                 };
                 this.state.folder = Some(folder);
-                let found = lib
+                this.library = scan.library.clone();
+                let worker = token.clone();
+                this.background(
+                    cx,
+                    move || scan.finish(|| worker.strong_count() > 0),
+                    move |this, updated, cx| {
+                        if token.upgrade().is_none() {
+                            return;
+                        }
+                        if let Some(lib) = updated {
+                            // 只替换同一次扫描的标签，保留用户在扫描途中进行的选曲、搜索和暂停。
+                            let pending = this.library.tracks[this.index].pending;
+                            this.library = lib;
+                            this.filter_tracks(cx);
+                            if pending {
+                                if this.player.is_none() {
+                                    this.duration = this.library.tracks[this.index].meta.seconds
+                                }
+                                this.load_details(cx);
+                            }
+                        }
+                    },
+                );
+                let found = this
+                    .library
                     .tracks
                     .iter()
                     .position(|t| Some(&t.path) == this.state.track.as_ref());
-                this.library = Arc::new(lib);
                 this.filter(cx);
                 if this.library.tracks.is_empty() {
                     this.stop();
@@ -281,7 +330,7 @@ impl AppView {
                     this.duration = 0.;
                     this.index = 0;
                     this.lyrics = Lyrics::default();
-                    this.cover = None;
+                    this.clear_cover(cx);
                     this.notify("目录内没有支持的音频文件");
                     return;
                 }
@@ -296,6 +345,14 @@ impl AppView {
                 }
             },
         );
+    }
+
+    fn clear_cover(&mut self, cx: &mut App) {
+        // img(Arc<Image>) 会把解码结果放进 GPUI 全局资源表。移除最后一个
+        // 强引用后，窗口会在绘制下一帧时回收对应的纹理。
+        if let Some(old) = self.cover.take() {
+            old.remove_asset(cx);
+        }
     }
 
     fn stop(&mut self) {
@@ -329,7 +386,7 @@ impl AppView {
             return;
         };
         self.song_id += 1;
-        self.cover = None;
+        self.clear_cover(cx);
         self.lyrics = Lyrics::default();
         let id = self.song_id;
         let t = track.clone();
@@ -344,7 +401,7 @@ impl AppView {
                 this.cover = details.cover;
                 let need_cover = this.cover.is_none();
                 let need_text = this.lyrics.lines.is_empty();
-                if (need_cover || need_text) && this.state.online_metadata {
+                if !track.pending && (need_cover || need_text) && this.state.online_metadata {
                     this.background(
                         cx,
                         move || online::supplement(&track, need_cover, need_text),
@@ -422,6 +479,10 @@ impl AppView {
         );
     }
     pub fn advance(&mut self, back: bool, ended: bool, cx: &mut Context<Self>) {
+        if self.scanning && self.library.tracks.len() == 1 && self.library.tracks[0].pending {
+            // 正在恢复的单首曲目只是占位，等真实列表就绪后再处理播放结束。
+            return;
+        }
         let i = self
             .state
             .mode
@@ -600,7 +661,7 @@ impl AppView {
         self.confirm_clear = false;
         self.menu = false;
         self.state.online_metadata = false;
-        self.cover = None;
+        self.clear_cover(cx);
         self.song_id += 1;
         self.background(
             cx,

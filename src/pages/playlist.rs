@@ -103,7 +103,7 @@ impl AppView {
                     }),
             );
         let mut page = col().flex_1().min_h_0().bg(rgba(0x0d1321ed)).child(header);
-        if count == 0 || self.scanning || self.searching {
+        if count == 0 || self.searching {
             return page.child(center().flex_1().text_color(rgb(0x8294ac)).child(
                 if self.scanning {
                     "正在扫描音乐目录…"

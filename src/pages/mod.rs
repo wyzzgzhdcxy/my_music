@@ -229,7 +229,11 @@ impl AppView {
                     .child(format!(
                         "{} / {}",
                         time(self.preview.unwrap_or(self.state.position)),
-                        time(self.duration)
+                        if self.duration > 0. {
+                            time(self.duration)
+                        } else {
+                            "--:--".into()
+                        }
                     )),
             );
         let controls = div()
@@ -324,7 +328,14 @@ impl Render for AppView {
         let bg = theme
             .background
             .clone()
-            .or_else(|| self.library.background.clone());
+            .or_else(|| self.library.background.clone())
+            .filter(|_| theme.enabled && !mini);
+        if self.displayed_bg != bg {
+            if let Some(old) = self.displayed_bg.take() {
+                ImageSource::from(old).remove_asset(cx);
+            }
+            self.displayed_bg = bg.clone();
+        }
         let mut root = col()
             .relative()
             .size_full()
@@ -346,9 +357,7 @@ impl Render for AppView {
         if mini {
             root = root.child(self.mini(cx))
         } else {
-            if theme.enabled
-                && let Some(bg) = bg
-            {
+            if let Some(bg) = bg {
                 root = root.child(
                     img(bg)
                         .absolute()
